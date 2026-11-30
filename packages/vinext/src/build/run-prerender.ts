@@ -38,6 +38,7 @@ import { startPrerenderProdServer, type PrerenderProdServer } from "./prerender-
 import { enterPrerenderPhase } from "./prerender-phase.js";
 import { PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
 import { resolveBuiltPagesEntryPath, resolveBuiltRscEntryPath } from "./server-entry.js";
+import { VINEXT_CLIENT_ENTRY_MANIFEST } from "../utils/client-entry-manifest.js";
 import type { VinextRouteRootConfig } from "../config/prerender.js";
 import { registerPrerenderCloudflareLoader } from "./prerender-cloudflare-loader.js";
 
@@ -116,6 +117,11 @@ type RunPrerenderOptions = {
    * Defaults to prerenderApp/prerenderPages internal defaults when omitted.
    */
   concurrency?: number;
+  /**
+   * The client environment's `publicDir`, whose files the client output keeps
+   * under the same paths. Defaults to `<root>/public`; `null` for none.
+   */
+  publicDir?: string | null;
 };
 
 /**
@@ -154,6 +160,83 @@ export function assertNoFatalPrerenderRoutes(routes: readonly PrerenderRouteResu
   throw new Error(
     `Prerender failed: ${fatalRoutes.length} route${fatalRoutes.length !== 1 ? "s" : ""} errored during static generation.\n${fatalList}`,
   );
+}
+
+/**
+ * Build metadata in the client output directory that is not part of the site.
+ * A file `publicDir` holds at the same path is the app's own and stays, as
+ * Next.js copies all of `public/` into the export (and as the build's own
+ * `.vite/` cleanup keeps `public/.vite/`, cloudflare/vinext#4697).
+ */
+function isClientBuildMetadata(relativePath: string, publicDir: string | null): boolean {
+  if (relativePath === ".vite") return false;
+  const isMetadataPath =
+    relativePath.startsWith(".vite/") ||
+    relativePath === VINEXT_CLIENT_ENTRY_MANIFEST ||
+    relativePath === ".assetsignore";
+  if (!isMetadataPath) return false;
+  return !publicDir || !fs.existsSync(path.join(publicDir, relativePath));
+}
+
+/**
+ * With `output: "export"`, a custom `distDir` names the export destination,
+ * like Next.js' `hasCustomExportOutput()` (packages/next/src/export/utils.ts):
+ * the build itself still writes to its intermediate directory (`.next` there,
+ * `dist/` here), and the finished site is copied to `distDir`. The default
+ * `.next` keeps vinext's export in the client output directory.
+ *
+ * The destination is replaced, like Next.js clearing its export `outDir`, so
+ * it must not overlap the project root or the build output it is copied from.
+ */
+export function copyStaticExportToDistDir(options: {
+  root: string;
+  exportDir: string;
+  buildOutDir: string;
+  distDir: string;
+  /** See RunPrerenderOptions.publicDir. */
+  publicDir?: string | null;
+}): void {
+  const { root, exportDir, buildOutDir, distDir } = options;
+  const publicDir = options.publicDir === undefined ? path.join(root, "public") : options.publicDir;
+  if (distDir === ".next") return;
+  const destination = path.resolve(root, distDir);
+  // Next.js reserves these two as export destinations.
+  // Ported from Next.js: packages/next/src/export/index.ts (exportAppImpl)
+  for (const reserved of ["public", "static"]) {
+    if (destination === path.join(root, reserved)) {
+      throw new Error(
+        `The '${reserved}' directory is reserved in Next.js and can not be used as the export out directory. https://nextjs.org/docs/messages/can-not-output-to-${reserved}`,
+      );
+    }
+  }
+  const overlaps = (a: string, b: string) => {
+    const relative = path.relative(a, b);
+    return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  };
+  if (
+    overlaps(destination, root) ||
+    overlaps(destination, buildOutDir) ||
+    overlaps(buildOutDir, destination) ||
+    overlaps(exportDir, destination) ||
+    // The export source inside the destination (exportDir "site/assets",
+    // distDir "site"): rmSync(destination) below would delete the source
+    // before cpSync reads it.
+    overlaps(destination, exportDir)
+  ) {
+    throw new Error(
+      `distDir "${distDir}" cannot be used as the static export destination: it overlaps the project root or vinext's build output (${path.relative(root, buildOutDir) || "."}/). Choose a separate directory, such as "out".`,
+    );
+  }
+  fs.rmSync(destination, { recursive: true, force: true });
+  fs.cpSync(exportDir, destination, {
+    recursive: true,
+    filter: (source) => !isClientBuildMetadata(path.relative(exportDir, source), publicDir),
+  });
+  // `.vite/` itself is walked so public files under it are kept; drop it when
+  // nothing of the app's ended up there.
+  try {
+    fs.rmdirSync(path.join(destination, ".vite"));
+  } catch {}
 }
 
 /**
@@ -348,6 +431,13 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
       allRoutes.push(...result.routes);
       if (result.outputFiles) allOutputFiles.push(...result.outputFiles);
     }
+
+    // Close the shared server before checking it, so a render worker that
+    // exited on its own after the last response still fails the build.
+    if (sharedProdServer) {
+      await sharedProdServer.close();
+      sharedProdServer.assertHealthy();
+    }
   } finally {
     try {
       // Close the shared prod server if we started one.
@@ -400,6 +490,16 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
         `Remove server-side data fetching (getServerSideProps, force-dynamic, revalidate) from these routes, ` +
         `or remove \`output: "export"\` from next.config.js.`,
     );
+  }
+
+  if (mode === "export") {
+    copyStaticExportToDistDir({
+      root,
+      exportDir: outDir,
+      buildOutDir,
+      distDir: config.distDir,
+      publicDir: options.publicDir,
+    });
   }
 
   injectPregeneratedConcretePaths(root, rscBundlePath, manifestDir, [configuredRscServerDir]);

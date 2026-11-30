@@ -2463,6 +2463,23 @@ describe("resolveNextConfig cachedNavigations", () => {
   });
 });
 
+describe("resolveNextConfig partialPrefetching", () => {
+  it("defaults partialPrefetching to false", async () => {
+    const resolved = await resolveNextConfig({ cacheComponents: true });
+    expect(resolved.partialPrefetching).toBe(false);
+  });
+
+  it("reads partialPrefetching alongside cacheComponents", async () => {
+    const resolved = await resolveNextConfig({ cacheComponents: true, partialPrefetching: true });
+    expect(resolved.partialPrefetching).toBe(true);
+  });
+
+  it("keeps partialPrefetching off without cacheComponents", async () => {
+    const resolved = await resolveNextConfig({ partialPrefetching: true });
+    expect(resolved.partialPrefetching).toBe(false);
+  });
+});
+
 describe("resolveNextConfig appNavFailHandling", () => {
   it("defaults experimental.appNavFailHandling to false", async () => {
     const resolved = await resolveNextConfig({});
@@ -2836,10 +2853,12 @@ describe("detectNextIntlConfig", () => {
       skipProxyUrlNormalize: false,
       typescript: {},
       output: "",
+      distDir: ".next",
       pageExtensions: ["tsx", "ts", "jsx", "js"],
       resolveExtensions: null,
       serverResolveExtensions: null,
       cacheComponents: false,
+      partialPrefetching: false,
       cachedNavigations: false,
       appNavFailHandling: false,
       gestureTransition: false,
@@ -2884,6 +2903,11 @@ describe("detectNextIntlConfig", () => {
       instrumentationClientInject: [],
       instrumentationClientRouteManifest: undefined,
       instrumentationServerValueInjections: {},
+      instrumentationInject: [],
+      strictRouteMatching: true,
+      explicitParallelRouteChildren: true,
+      typedRoutes: false,
+      prepareNavigation: false,
       clientTraceMetadata: undefined,
       staleTimes: { dynamic: 0, static: 300 },
       cacheLife: parseCacheLifeProfiles(undefined),

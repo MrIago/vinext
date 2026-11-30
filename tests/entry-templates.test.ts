@@ -26,6 +26,9 @@ import {
   classifyAppPageRouteStaticEligibility,
   isAppInterceptRenderedDynamically,
   isAppPageRouteRenderedDynamically,
+  readAppInterceptInstantConfig,
+  readAppPageRouteHasPartialPrefetching,
+  readAppPageRouteInstantConfig,
 } from "../packages/vinext/src/build/app-page-static-eligibility.js";
 import {
   generateAppRequestRscEntry,
@@ -659,6 +662,112 @@ describe("App Router generated manifest construction", () => {
     } finally {
       fs.rmSync(appDir, { force: true, recursive: true });
     }
+  });
+
+  it("records each route's unstable_instant config, parallel slots' and intercepts' included", async () => {
+    const graph = await buildAppRouteGraph(
+      path.resolve(import.meta.dirname, "fixtures/app-instant-config/app"),
+      createValidFileMatcher(),
+    );
+    const prefetchRoutes = toLinkPrefetchRoutes(graph.routes, undefined, {
+      route: (route) => readAppPageRouteInstantConfig(route, null),
+      intercept: (intercept, layoutPaths) =>
+        readAppInterceptInstantConfig(intercept, layoutPaths, null),
+    });
+    const instantByPattern = Object.fromEntries(
+      prefetchRoutes.map((route) => [route.patternParts.join("/"), route.instant]),
+    );
+    expect(instantByPattern).toEqual({
+      "": undefined,
+      feed: undefined,
+      "opted-out": undefined,
+      "photos/:id": undefined,
+      "runtime/:id": "runtime",
+      slot: "runtime",
+      static: "static",
+    });
+    // The intercepting page's config applies under its interception context.
+    expect(
+      prefetchRoutes.find((route) => route.patternParts.join("/") === "photos/:id")?.intercepts,
+    ).toEqual([
+      { instant: "static", sourcePatternParts: ["feed"], targetPatternParts: ["photos", ":id"] },
+    ]);
+  });
+
+  // Next.js's `SubtreeHasPartialPrefetching` route tree hint
+  // (vercel/next.js#94448, #94655): any segment's `prefetch = "partial"` opts
+  // the route in, and the document's own route tree carries it.
+  it("records which routes opt into Partial Prefetching", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-partial-prefetching-"));
+    const appDir = path.join(tmpDir, "app");
+    const page = "export default function Page() { return null; }\n";
+    const layout = "export default function Layout({ children }) { return children; }\n";
+    const write = (relativePath: string, source: string) => {
+      fs.mkdirSync(path.dirname(path.join(appDir, relativePath)), { recursive: true });
+      fs.writeFileSync(path.join(appDir, relativePath), source);
+    };
+    try {
+      write("layout.tsx", layout);
+      write("page.tsx", page);
+      write("partial/page.tsx", `export const prefetch = "partial";\n${page}`);
+      write("legacy/layout.tsx", `export const unstable_prefetch = "partial";\n${layout}`);
+      write("legacy/page.tsx", page);
+      write("slot/layout.tsx", layout);
+      write("slot/page.tsx", page);
+      write("slot/@panel/page.tsx", `export const prefetch = "partial";\n${page}`);
+      write("auto/page.tsx", `export const prefetch = "auto";\n${page}`);
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+      const hasPartialPrefetching = (route: AppRoute) =>
+        readAppPageRouteHasPartialPrefetching(route, null);
+      const prefetchRoutes = toLinkPrefetchRoutes(
+        graph.routes,
+        undefined,
+        undefined,
+        hasPartialPrefetching,
+      );
+      expect(
+        Object.fromEntries(
+          prefetchRoutes.map((route) => [route.patternParts.join("/"), route.partialPrefetching]),
+        ),
+      ).toEqual({
+        "": undefined,
+        auto: undefined,
+        legacy: true,
+        partial: true,
+        slot: true,
+      });
+      const entryCode = generateBrowserEntry(
+        graph.routes,
+        [],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        hasPartialPrefetching,
+      );
+      expect(entryCode).toContain('"partialPrefetching":true');
+    } finally {
+      fs.rmSync(tmpDir, { force: true, recursive: true });
+    }
+  });
+
+  it("reads an intercepting page's unstable_instant config from its own layouts only", () => {
+    const appDir = path.resolve(import.meta.dirname, "fixtures/app-instant-config/app");
+    const intercept = {
+      convention: "..",
+      targetPattern: "/photos/:id",
+      sourceMatchPattern: "/feed",
+      pagePath: path.join(appDir, "feed/@modal/(..)photos/[id]/page.tsx"),
+      layoutPaths: [],
+      loadingPaths: [],
+      loadingTreePositions: [],
+      params: ["id"],
+    } satisfies AppRoute["siblingIntercepts"][number];
+    // `runtime/layout.tsx` opts into runtime prefetches but isn't above the page.
+    const layoutPaths = ["layout.tsx", "feed/layout.tsx", "runtime/layout.tsx"].map((file) =>
+      path.join(appDir, file),
+    );
+    expect(readAppInterceptInstantConfig(intercept, layoutPaths, null)).toBe("static");
   });
 
   it("classifies each intercepting page as its own route for its target", async () => {
@@ -2233,7 +2342,10 @@ describe("App Router entry templates", () => {
     expect(code).not.toContain("virtual:vinext-cacheability-manifest");
     expect(code).toContain('dispatchPagesResponseStage(stageRequest, "api")');
     expect(code).toContain(
-      'dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesRequestEntry.hasRequestAwareDocument, route?.runsInitialProps === true)',
+      "const route = __pagesRequestEntry.matchPageRoute?.(pagesUrl, stageRequest, excluded)?.route;",
+    );
+    expect(code).toContain(
+      'dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesRequestEntry.hasRequestAwareDocument, route?.runsInitialProps === true, renderOptions?.reportNoFallback ? { routes: renderOptions.noFallbackRoutes ?? [] } : undefined)',
     );
     expect(code).toContain("buildId: process.env.__VINEXT_BUILD_ID ?? null");
     expect(code).toContain("return __dispatchAppRequestStage(request, ctx, dispatchResponseStage");

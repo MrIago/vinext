@@ -822,8 +822,11 @@ describe("Pages Router integration", () => {
     expect(entries).toBeDefined();
     expect(Array.isArray(entries)).toBe(true);
 
+    // `ts` is a page extension here, so `.ts` leaves skip declaration files.
+    expect(entries).toEqual(
+      expect.arrayContaining(["pages/**/*.{tsx,jsx,js}", "pages/**/!(.*|*.d).ts"]),
+    );
     const glob = (entries as string[]).join(",");
-    expect(glob).toMatch(/pages\/\*\*\/\*\.\{tsx,ts,jsx,js\}/);
     expect(glob).toContain("instrumentation.ts");
     expect(glob).toContain("instrumentation-client.ts");
   });
@@ -1004,14 +1007,14 @@ describe("Pages Router integration", () => {
     const first = await fetch(`${baseUrl}/isr-test`);
     expect(first.status).toBe(200);
     expect(first.headers.get("x-vinext-cache")).toBeNull();
-    expect(first.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(first.headers.get("cache-control")).toBe("no-store");
     const firstHtml = await first.text();
     expect(firstHtml).not.toContain("nonce=");
 
     const repeated = await fetch(`${baseUrl}/isr-test`);
     expect(repeated.status).toBe(200);
     expect(repeated.headers.get("x-vinext-cache")).toBeNull();
-    expect(repeated.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(repeated.headers.get("cache-control")).toBe("no-store");
     await repeated.text();
 
     const second = await fetch(`${baseUrl}/isr-test?mw-csp-nonce=pages-isr`);
@@ -1019,7 +1022,7 @@ describe("Pages Router integration", () => {
     expect(second.headers.get("content-security-policy")).toBe(
       "script-src 'nonce-pages-isr' 'strict-dynamic';",
     );
-    expect(second.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(second.headers.get("cache-control")).toBe("no-store");
     expect(second.headers.get("x-vinext-cache")).toBeNull();
     const secondHtml = await second.text();
     expect(secondHtml).toContain(
@@ -1104,13 +1107,25 @@ describe("Pages Router integration", () => {
     expect(setCookie).toContain("gssp_token=abc123");
   });
 
+  // Ported from Next.js: test/development/dev-cache-control/dev-cache-control.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/development/dev-cache-control/dev-cache-control.test.ts
+  // A stored dev document would be restored by a back navigation without
+  // revalidation, showing output from before the latest edit.
+  it("sends no-store for Pages Router documents and data in development", async () => {
+    const page = await fetch(`${baseUrl}/ssr`);
+    expect(page.headers.get("cache-control")).toBe("no-store");
+    const data = await fetch(`${baseUrl}/_next/data/test-build-id/ssr.json`);
+    expect(data.status).toBe(200);
+    expect(data.headers.get("cache-control")).toBe("no-store");
+  });
+
   // Regression for #1461: gSSP responses must carry the default Cache-Control
   // header that Next.js applies for getServerSideProps pages so CDNs and
   // browsers do not cache the per-request payload.
   it("sets the default Cache-Control header on getServerSideProps responses", async () => {
     const res = await fetch(`${baseUrl}/ssr`);
     expect(res.status).toBe(200);
-    expect(res.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
   // Next.js development always overrides authored cache lifetimes.
@@ -1118,7 +1133,7 @@ describe("Pages Router integration", () => {
   it("uses the development Cache-Control even when getServerSideProps sets one", async () => {
     const res = await fetch(`${baseUrl}/ssr-cache-control`);
     expect(res.status).toBe(200);
-    expect(res.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
   it("getServerSideProps calling res.end() short-circuits the response", async () => {
@@ -1129,6 +1144,16 @@ describe("Pages Router integration", () => {
     expect(res.headers.get("content-length")).toBe("35");
     const body = await res.json();
     expect(body).toEqual({ ok: true, source: "gssp-res-end" });
+  });
+
+  // Ported from Next.js: test/e2e/404-page/404-page.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/404-page/404-page.test.ts
+  it("renders pages/404 for a TypeScript declaration file under pages/", async () => {
+    for (const pathname of ["/declaration-file", "/declaration-file.d"]) {
+      const res = await fetch(`${baseUrl}${pathname}`);
+      expect(res.status).toBe(404);
+      expect(await res.text()).toContain("Page Not Found");
+    }
   });
 
   it("getServerSideProps returning notFound renders custom 404 page", async () => {
@@ -1245,7 +1270,7 @@ describe("Pages Router integration", () => {
     // The document 404 is a rendered page, which Next.js dev never caches.
     const notFoundDocument = await fetch(`${baseUrl}/gssp-not-found?hiding=true`);
     expect(notFoundDocument.status).toBe(404);
-    expect(notFoundDocument.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(notFoundDocument.headers.get("cache-control")).toBe("no-store");
   });
 
   it("keeps a getServerSideProps Cache-Control on redirects", async () => {
@@ -1329,7 +1354,7 @@ describe("Pages Router integration", () => {
       ]) {
         const notFoundDocument = await fetch(`${baseUrl}/gssp-not-found?${search}`);
         expect(notFoundDocument.status).toBe(404);
-        expect(notFoundDocument.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+        expect(notFoundDocument.headers.get("cache-control")).toBe("no-store");
       }
     },
   );
@@ -1562,7 +1587,7 @@ export async function getStaticPaths() {
       expect(first.status).toBe(404);
       expect(first.headers.get("x-nextjs-cache")).toBe("HIT");
       expect(first.headers.get("x-vinext-cache")).toBeNull();
-      expect(first.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+      expect(first.headers.get("cache-control")).toBe("no-store");
       const firstHtml = await first.text();
       expect(firstHtml).toContain('<p id="not-found">404 page 1</p>');
       expect(firstHtml).toContain('"paramsAreUndefined":true');
@@ -1581,7 +1606,7 @@ export async function getStaticPaths() {
       expect(second.status).toBe(404);
       expect(second.headers.get("x-nextjs-cache")).toBe("HIT");
       expect(second.headers.get("x-vinext-cache")).toBeNull();
-      expect(second.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+      expect(second.headers.get("cache-control")).toBe("no-store");
       const secondHtml = await second.text();
       expect(secondHtml).toContain('<p id="not-found">404 page 2</p>');
       expect(secondHtml).toContain('"paramsAreUndefined":true');
@@ -3486,7 +3511,7 @@ export const config = { matcher: "${matcher}" };
     expect(res.status).toBe(200);
     expect(res.headers.get("x-nextjs-cache")).toBe("MISS");
     expect(res.headers.get("x-vinext-cache")).toBeNull();
-    expect(res.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(res.headers.get("cache-control")).toBe("no-store");
     const html = await res.text();
     expect(html).toContain("Loading product...");
     // The full-content branch must NOT render — getStaticProps was skipped.
@@ -3526,7 +3551,7 @@ export const config = { matcher: "${matcher}" };
     const finalRes = await fetch(`${baseUrl}/products/${slug}`);
     expect(finalRes.headers.get("x-nextjs-cache")).toBe("MISS");
     expect(finalRes.headers.get("x-vinext-cache")).toBeNull();
-    expect(finalRes.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(finalRes.headers.get("cache-control")).toBe("no-store");
     const finalHtml = await finalRes.text();
     expect(finalHtml).toContain("Loading product...");
   });
@@ -4865,7 +4890,7 @@ describe("Virtual server entry generation", () => {
       const firstHtml = await firstRes.text();
       expect(firstRes.status).toBe(200);
       expect(firstRes.headers.get("x-vinext-cache")).toBeNull();
-      expect(firstRes.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+      expect(firstRes.headers.get("cache-control")).toBe("no-store");
       expect(firstHtml).toContain("Global CSS ISR Test");
       for (const href of fixture.isrDevStylesheetHrefs) {
         expect(getStylesheetHrefs(firstHtml)).toContain(href);
@@ -4875,7 +4900,7 @@ describe("Virtual server entry generation", () => {
       const secondHtml = await secondRes.text();
       expect(secondRes.status).toBe(200);
       expect(secondRes.headers.get("x-vinext-cache")).toBeNull();
-      expect(secondRes.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+      expect(secondRes.headers.get("cache-control")).toBe("no-store");
       expect(secondHtml).toContain("Global CSS ISR Test");
       for (const href of fixture.isrDevStylesheetHrefs) {
         expect(getStylesheetHrefs(secondHtml)).toContain(href);
@@ -6241,6 +6266,8 @@ describe("Production build", () => {
     // Should contain route patterns from our fixture pages
     expect(entryContent).toContain("/about");
     expect(entryContent).toContain("/ssr");
+    // pages/declaration-file.d.ts is not a page (Next.js 404-page e2e test).
+    expect(entryContent).not.toContain("declaration-file");
   });
 
   // Ported from Next.js: test/e2e/handle-non-hoisted-swc-helpers/index.test.ts
@@ -11480,7 +11507,7 @@ describe("custom App optional pageProps envelope parity", () => {
       expect(missResponse.status).toBe(200);
       expect(missResponse.headers.get("x-nextjs-cache")).toBe(mode === "dev" ? "HIT" : "MISS");
       if (mode === "dev") {
-        expect(missResponse.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+        expect(missResponse.headers.get("cache-control")).toBe("no-store");
       }
       const missHtml = await missResponse.text();
       expect(missHtml).toContain(
@@ -11575,7 +11602,7 @@ describe("custom App optional pageProps envelope parity", () => {
   it("keeps the development Cache-Control on a getServerSideProps notFound in dev", async () => {
     const response = await fetch(`${devUrl}/gssp-not-found`);
     expect(response.status).toBe(404);
-    expect(response.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(response.headers.get("cache-control")).toBe("no-store");
     await response.body?.cancel();
 
     // The getServerSideProps default is set before the 404 render, so a
@@ -11701,4 +11728,41 @@ export default function Page() { return <p>manifest reuse</p>; }
     },
     120000,
   );
+});
+
+// Ported from Next.js: test/e2e/404-page/404-page.test.ts (declaration files
+// next to pages). Next.js createPagesMapping (build/route-discovery.ts) skips
+// `.d.ts` files when `ts` is a page extension, `_app` and `_document`
+// included, and Turbopack always skips them.
+describe("Pages Router declaration special files", () => {
+  const fixtureDir = path.resolve(import.meta.dirname, "fixtures/pages-declaration-special-files");
+
+  it("does not use _app.d.ts or _document.d.ts in dev", async () => {
+    const { server, baseUrl } = await startFixtureServer(fixtureDir);
+    try {
+      const res = await fetch(`${baseUrl}/`);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain("Declaration special files home");
+      // Dev falls back to the default _app/_document for a missing default
+      // export, so check the declarations were never loaded.
+      for (const file of ["_app.d.ts", "_document.d.ts"]) {
+        const filePath = toSlash(path.join(fixtureDir, "pages", file));
+        expect(server.environments.ssr.moduleGraph.getModulesByFile(filePath)).toBeUndefined();
+      }
+    } finally {
+      await server.close();
+    }
+  }, 60_000);
+
+  it("does not use _app.d.ts or _document.d.ts in a production build", async () => {
+    const entryPath = await buildPagesFixture(fixtureDir);
+    try {
+      const entry = await import(pathToFileURL(entryPath).href);
+      const res = await entry.renderPage(new Request("http://localhost/"), "/", null);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain("Declaration special files home");
+    } finally {
+      fs.rmSync(path.dirname(path.dirname(entryPath)), { recursive: true, force: true });
+    }
+  }, 120_000);
 });

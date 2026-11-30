@@ -16,8 +16,10 @@ import { createFromReadableStream } from "@vitejs/plugin-rsc/ssr";
 import {
   renderToReadableStream,
   renderToStaticMarkup,
+  resume,
   type RenderToReadableStreamOptions,
 } from "react-dom/server";
+import type { PostponedState } from "react-dom/static";
 import clientReferences, { routeClientReferences } from "virtual:vite-rsc/client-references";
 import type { NavigationContext } from "vinext/shims/navigation-server";
 import {
@@ -29,7 +31,10 @@ import {
   setNavigationContext,
 } from "vinext/shims/navigation-server";
 import { runWithNavigationContext } from "vinext/shims/navigation-state";
-import { startCandidateSearchParamsGate } from "./app-ssr-search-params-gate.js";
+import {
+  resolveSsrSearchParams,
+  startCandidateSearchParamsGate,
+} from "./app-ssr-search-params-gate.js";
 import { onRenderDynamicLatched } from "vinext/shims/internal/headers-state";
 import { createClientPageSsrSearchParamsSource } from "./app-page-search-params-observation.js";
 import { runWithRootParamsScope, type RootParams } from "vinext/shims/root-params";
@@ -63,11 +68,12 @@ import {
   createNavigationRuntimeRscMetadataScript,
   createRscEmbedTransform,
   createTickBufferedTransform,
+  getInlineCss,
   rewriteInlineCssStylesheetLinks,
   waitAtLeastOneReactRenderTask,
   type InitialNavigationCacheMetadata,
 } from "./app-ssr-stream.js";
-import type { AppSsrRenderResult } from "./app-page-stream.js";
+import type { AppPagePprShellResume, AppSsrRenderResult } from "./app-page-stream.js";
 import { trackQueuedFlightRuns } from "./queued-flight-runs.js";
 import { deferUntilStreamConsumed } from "./defer-until-stream-consumed.js";
 import { createSsrErrorMetaRenderer } from "./app-ssr-error-meta.js";
@@ -92,7 +98,7 @@ import {
   runWithStreamedClientReferences,
   wrapClientReferenceRequire,
 } from "./app-streamed-client-references.js";
-import { RSC_FORM_STATE_GLOBAL } from "../client/browser-globals.js";
+import { INLINE_FONT_HREFS_ATTRIBUTE, RSC_FORM_STATE_GLOBAL } from "../client/browser-globals.js";
 import { ssrServerConsumerManifest } from "./app-client-reference-manifest.js";
 import { isPprFallbackShellAbortError } from "vinext/shims/ppr-fallback-shell";
 import DefaultGlobalError from "vinext/shims/default-global-error";
@@ -171,6 +177,27 @@ function createUtf8Stream(html: string): ReadableStream<Uint8Array> {
     start(controller) {
       controller.enqueue(encoder.encode(html));
       controller.close();
+    },
+  });
+}
+
+/** `stream`, after `html`. */
+function prependUtf8(html: string, stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const reader = stream.getReader();
+  let sentHtml = false;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (!sentHtml) {
+        sentHtml = true;
+        controller.enqueue(new TextEncoder().encode(html));
+        return;
+      }
+      const { done, value } = await reader.read();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
     },
   });
 }
@@ -284,7 +311,7 @@ function renderInsertedHtml(insertedElements: readonly unknown[]): string {
 function renderFontHtml(
   fontData?: FontData,
   nonce?: string,
-  options: { includeStyles?: boolean } = {},
+  options: { includeStyles?: boolean; inlinedFontHrefs?: string } = {},
 ): string {
   if (!fontData) return "";
 
@@ -304,14 +331,43 @@ function renderFontHtml(
   }
 
   if (includeStyles && fontData.styles && fontData.styles.length > 0) {
-    fontHTML += `<style data-vinext-fonts${nonceAttr}>${fontData.styles.join("\n")}</style>\n`;
+    const fontHrefsAttr = options.inlinedFontHrefs
+      ? ` ${INLINE_FONT_HREFS_ATTRIBUTE}="${escapeHtmlAttr(options.inlinedFontHrefs)}"`
+      : "";
+    fontHTML += `<style data-vinext-fonts${nonceAttr}${fontHrefsAttr}>${fontData.styles.join("\n")}</style>\n`;
   }
 
   return fontHTML;
 }
 
-function hasInlineCssManifest(manifest: Record<string, string> | undefined): boolean {
+function hasInlineCssManifest(
+  manifest: Record<string, string> | undefined,
+): manifest is Record<string, string> {
   return manifest !== undefined && Object.keys(manifest).length > 0;
+}
+
+/**
+ * With `experimental.inlineCss`, Next.js inlines every stylesheet, the
+ * next/font CSS included. The font stylesheets (the extracted
+ * next/font/local rules and the self-hosted Google CSS) are linked from the
+ * head by the font collector, not rendered as React stylesheet resources, so
+ * the Fizz link rewrite never sees them. Swap each one the inline manifest
+ * knows for its CSS, which then joins the font styles merged into the first
+ * inline `<style>`. Links the manifest doesn't know stay links.
+ */
+function inlineFontStylesheets(
+  fontData: FontData | undefined,
+  manifest: Record<string, string> | undefined,
+): FontData | undefined {
+  if (!fontData?.links?.length || !hasInlineCssManifest(manifest)) return fontData;
+  const links: string[] = [];
+  const styles: string[] = [];
+  for (const url of fontData.links) {
+    const css = getInlineCss(manifest, url);
+    if (css === null) links.push(url);
+    else styles.push(css);
+  }
+  return { ...fontData, links, styles: [...styles, ...(fontData.styles ?? [])] };
 }
 
 /**
@@ -413,6 +469,16 @@ export async function handleSsr(
     /** Out-parameter: filled with accumulated raw RSC bytes when sideStream is consumed. */
     capturedRscDataRef?: { value: Promise<ArrayBuffer> | null };
     pprFallbackShellSignal?: AbortSignal;
+    /**
+     * Whether the fallback shell's payload left holes, so that its document is
+     * a prelude even where React completed its HTML.
+     */
+    isPprFallbackShellPartial?: () => boolean;
+    /**
+     * A stored shell this render resumes: its prelude is sent first, then the
+     * HTML of its holes, the payload and the document's end.
+     */
+    pprShellResume?: AppPagePprShellResume;
     /** Aborts a streaming render whose document is given up. */
     signal?: AbortSignal;
     /**
@@ -519,20 +585,24 @@ export async function handleSsr(
         })
       : null;
     const requiredNavigationContext = requireNavigationContext(navContext);
+    // A resumed shell's holes read the query its head told the browser to.
+    const { searchParams, gate } = resolveSsrSearchParams(
+      requiredNavigationContext.searchParams,
+      options?.pprShellResume?.browserSearch,
+      searchParamsGate?.gate,
+    );
     const ssrNavigationContext = {
       ...requiredNavigationContext,
+      searchParams,
       isStaticGeneration: options?.isStaticGeneration,
       isForceStatic: options?.isForceStatic,
-      searchParamsGate: searchParamsGate?.gate,
+      searchParamsGate: gate,
       // A client page reading this marks the render dynamic, like a server
       // page's searchParams.
-      getClientPageSearchParams: createClientPageSsrSearchParamsSource(
-        requiredNavigationContext.searchParams,
-        {
-          isForceStatic: options?.isForceStatic,
-          isPprFallbackShell: options?.pprFallbackShellSignal !== undefined,
-        },
-      ),
+      getClientPageSearchParams: createClientPageSsrSearchParamsSource(searchParams, {
+        isForceStatic: options?.isForceStatic,
+        isPprFallbackShell: options?.pprFallbackShellSignal !== undefined,
+      }),
     };
 
     // A render waits for its route's client references, so a cold render
@@ -799,33 +869,34 @@ export async function handleSsr(
             : undefined,
           maxHeadersLength: captureHeaders ? maxHeadersLength : undefined,
           signal: options?.signal,
-          onError(error: unknown) {
-            if (pprFallbackShellSignal && isPprFallbackShellAbortError(error)) {
-              return undefined;
-            }
-            if (isAppRenderAbortError(error) || htmlCancellation.isReason(error)) {
-              return undefined;
-            }
-
-            errorMetaRenderer.capture(error);
-
-            const instrumentationDigest = options?.onSsrError?.(error);
-            if (typeof instrumentationDigest === "string") {
-              return instrumentationDigest;
-            }
-
-            const existingDigest = getNextErrorDigest(error);
-            if (existingDigest !== null) return existingDigest;
-
-            if (process.env.NODE_ENV === "production" && error) {
-              const message = getErrorMessage(error);
-              const stack = error instanceof Error ? (error.stack ?? "") : "";
-              return ssrErrorDigest(message + stack);
-            }
-
-            return undefined;
-          },
+          onError: handleRenderError,
         };
+        function handleRenderError(error: unknown): string | undefined {
+          if (pprFallbackShellSignal && isPprFallbackShellAbortError(error)) {
+            return undefined;
+          }
+          if (isAppRenderAbortError(error) || htmlCancellation.isReason(error)) {
+            return undefined;
+          }
+
+          errorMetaRenderer.capture(error);
+
+          const instrumentationDigest = options?.onSsrError?.(error);
+          if (typeof instrumentationDigest === "string") {
+            return instrumentationDigest;
+          }
+
+          const existingDigest = getNextErrorDigest(error);
+          if (existingDigest !== null) return existingDigest;
+
+          if (process.env.NODE_ENV === "production" && error) {
+            const message = getErrorMessage(error);
+            const stack = error instanceof Error ? (error.stack ?? "") : "";
+            return ssrErrorDigest(message + stack);
+          }
+
+          return undefined;
+        }
 
         let htmlStream: ReadableStream<Uint8Array>;
         let renderComplete = Promise.resolve();
@@ -908,6 +979,9 @@ export async function handleSsr(
           caughtBoundaries = boundaries;
           return withCaughtNotFoundBoundaries(boundaries, ssrRoot);
         };
+        // React's postponed state for a fallback shell's prelude.
+        let pprPostponed: PostponedState | null = null;
+        const pprShellResume = options?.pprShellResume;
         // A caught document that can't render answers by how it failed. A
         // notFound(), forbidden() or unauthorized() outside the caught
         // boundaries leaves the shell's own error to its fallback document,
@@ -981,7 +1055,9 @@ export async function handleSsr(
             // suspends to the nearest one; with no loading.js above it, the
             // shell is empty.
             setTimeout(() => htmlAbortController.abort(), 0);
-            return (await pendingHtml).prelude;
+            const result = await pendingHtml;
+            pprPostponed = result.postponed;
+            return result.prelude;
           };
           try {
             htmlStream = await prerenderFallbackShell(ssrRoot);
@@ -1002,6 +1078,26 @@ export async function handleSsr(
               }
               break;
             }
+          }
+        } else if (pprShellResume) {
+          // Like Next.js, only the shell's holes render: React replays the
+          // tree to them from the shell's postponed state. A shell whose
+          // holes are all in its payload has no HTML left to render.
+          if (pprShellResume.postponed === null) {
+            htmlStream = createUtf8Stream("");
+          } else {
+            const resumedHtmlStream = await runWithStreamedClientReferences(
+              streamedReferences,
+              () =>
+                resume(ssrRoot, pprShellResume.postponed as PostponedState, {
+                  nonce: options?.scriptNonce,
+                  onError: handleRenderError,
+                  signal: options?.signal,
+                }),
+            );
+            renderComplete = resumedHtmlStream.allReady;
+            if (options?.waitForAllReady === true) await resumedHtmlStream.allReady;
+            htmlStream = resumedHtmlStream;
           }
         } else {
           let streamingHtmlStream: Awaited<ReturnType<typeof renderToReadableStream>> | undefined;
@@ -1082,14 +1178,19 @@ export async function handleSsr(
         // (prod-server.ts) or via build-time bundle injection (index.ts). Left
         // undefined in dev, which naturally disables inline CSS there.
         const inlineCssManifest = globalThis.__VINEXT_INLINE_CSS__;
-        const fontStyles = fontData?.styles ?? [];
+        const pageFontData = inlineFontStylesheets(fontData, inlineCssManifest);
+        const fontStyles = pageFontData?.styles ?? [];
         const mergeFontStylesIntoInlineCss =
           fontStyles.length > 0 && hasInlineCssManifest(inlineCssManifest);
         const inlineCssFontStyles = mergeFontStylesIntoInlineCss ? fontStyles.join("\n") : "";
-        const inlineCssFontStyleFallbackHTML = mergeFontStylesIntoInlineCss
-          ? renderFontHtml({ styles: fontStyles }, options?.scriptNonce)
+        // The font stylesheets whose CSS the inline styles now hold.
+        const inlinedFontHrefs = mergeFontStylesIntoInlineCss
+          ? (fontData?.links ?? []).filter((url) => !pageFontData?.links?.includes(url)).join(" ")
           : "";
-        const fontHTML = renderFontHtml(fontData, options?.scriptNonce, {
+        const inlineCssFontStyleFallbackHTML = mergeFontStylesIntoInlineCss
+          ? renderFontHtml({ styles: fontStyles }, options?.scriptNonce, { inlinedFontHrefs })
+          : "";
+        const fontHTML = renderFontHtml(pageFontData, options?.scriptNonce, {
           includeStyles: !mergeFontStylesIntoInlineCss,
         });
         // Trace meta tags only need to land in the document head once.
@@ -1106,7 +1207,13 @@ export async function handleSsr(
           }
           return traceMetaHTML;
         };
-        let didInjectHeadHTML = false;
+        // A fallback shell whose payload or HTML left holes is a prelude. It
+        // keeps no payload and no end, which a request resuming it sends.
+        const isPprShellPrelude =
+          pprFallbackShellSignal !== undefined &&
+          (pprPostponed !== null || options?.isPprFallbackShellPartial?.() === true);
+        // A resumed shell's prelude already holds the head.
+        let didInjectHeadHTML = pprShellResume !== undefined;
         let headHidQuery = false;
         let didSendRenderedSearch = false;
         // A render that turns dynamic after the head hid its query won't be
@@ -1182,26 +1289,37 @@ export async function handleSsr(
         // waits for `allReady` first registers every such Script before this
         // runs. Next.js renders a late Script's queue push in place, but its
         // bootstrap has usually drained the queue by then, so it doesn't run
-        // there either; Next.js documents these scripts for the root layout.
+        // there either; Next.js documents these scripts for the root layout. A
+        // resume, whose prelude already sent the head, calls this before each
+        // batch for the scripts its holes registered since.
         const getBeforeInteractiveHeadHTML = (): string =>
-          renderBeforeInteractiveInlineScripts(beforeInteractiveInlineScripts);
+          renderBeforeInteractiveInlineScripts(
+            pprShellResume
+              ? beforeInteractiveInlineScripts.splice(0)
+              : beforeInteractiveInlineScripts,
+          );
 
         if (shouldDelayInitialHtmlPull) {
           await waitAtLeastOneReactRenderTask();
         }
 
-        const finalStream = deferUntilStreamConsumed(
-          htmlStream.pipeThrough(
-            createTickBufferedTransform(
-              rscEmbed,
-              getInsertedHTML,
-              getBeforeInteractiveHeadHTML,
-              inlineCssManifest,
-              inlineCssFontStyles,
-              inlineCssFontStyleFallbackHTML,
-              options?.scriptNonce,
-            ),
+        const transformedStream = htmlStream.pipeThrough(
+          createTickBufferedTransform(
+            rscEmbed,
+            getInsertedHTML,
+            getBeforeInteractiveHeadHTML,
+            inlineCssManifest,
+            inlineCssFontStyles,
+            inlineCssFontStyleFallbackHTML,
+            options?.scriptNonce,
+            isPprShellPrelude ? "prelude" : pprShellResume ? "resume" : "document",
+            inlinedFontHrefs,
           ),
+        );
+        const finalStream = deferUntilStreamConsumed(
+          pprShellResume
+            ? prependUtf8(pprShellResume.prelude, transformedStream)
+            : transformedStream,
           cleanup,
           undefined,
           htmlCancellation.record,
@@ -1222,6 +1340,7 @@ export async function handleSsr(
           capturedRscData: options?.capturedRscDataRef?.value ?? null,
           shellErrorRecovered,
           ...(caughtShellError === undefined ? {} : { caughtShellError }),
+          ...(isPprShellPrelude ? { pprShellPrelude: { postponed: pprPostponed } } : {}),
           linkHeader: reactLinkHeader,
         };
       } catch (error) {

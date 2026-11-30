@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import path from "pathslash";
 import type { Rollup } from "vite";
 import { parseModuleRecord } from "../plugins/ast-utils.js";
+import { interceptLayoutSlotModulePaths } from "../routing/app-route-graph.js";
 import { actionOwnerRouteEntryIds } from "./action-owner-manifest.js";
 
 /**
@@ -67,6 +68,7 @@ function renderedRouteFiles(route: ClientReferenceGroupRoute): string[] {
     ...route.parallelSlots.flatMap((slot) => [
       ...(slot.pagePath ? [slot.pagePath, slot.layoutPath] : [slot.defaultPath]),
       ...(slot.configLayoutPaths ?? []),
+      ...interceptLayoutSlotModulePaths({ layoutSlots: slot.configLayoutSlots }),
     ]),
   ].filter((value): value is string => typeof value === "string");
 }
@@ -84,6 +86,7 @@ function interceptEntryIds(intercept: ClientReferenceGroupIntercept): string[] {
     ...(intercept.forbiddenPaths ?? []),
     ...(intercept.unauthorizedPaths ?? []),
     ...(intercept.errorPaths ?? []),
+    ...interceptLayoutSlotModulePaths(intercept),
   ].filter((value): value is string => typeof value === "string");
 }
 

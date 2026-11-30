@@ -1,6 +1,7 @@
 import type { RscPluginManager } from "@vitejs/plugin-rsc";
 import type { Rollup } from "vite";
 import type { AppRoute } from "../routing/app-route-graph.js";
+import { interceptLayoutSlotModulePaths } from "../routing/app-route-graph.js";
 
 type ActionOwnerRoute = Pick<
   AppRoute,
@@ -65,6 +66,7 @@ export function actionOwnerRouteEntryIds(route: ActionOwnerRoute): string[] {
       slot.defaultPath,
       slot.layoutPath,
       ...(slot.configLayoutPaths ?? []),
+      ...interceptLayoutSlotModulePaths({ layoutSlots: slot.configLayoutSlots }),
       slot.loadingPath,
       ...(slot.loadingPaths ?? []),
       slot.errorPath,
@@ -83,6 +85,7 @@ export function actionOwnerRouteEntryIds(route: ActionOwnerRoute): string[] {
         ...(intercept.forbiddenPaths ?? []),
         ...(intercept.unauthorizedPaths ?? []),
         ...(intercept.errorPaths ?? []),
+        ...interceptLayoutSlotModulePaths(intercept),
       ]),
     ]),
     ...route.siblingIntercepts.flatMap((intercept) => [
@@ -96,6 +99,7 @@ export function actionOwnerRouteEntryIds(route: ActionOwnerRoute): string[] {
       ...(intercept.forbiddenPaths ?? []),
       ...(intercept.unauthorizedPaths ?? []),
       ...(intercept.errorPaths ?? []),
+      ...interceptLayoutSlotModulePaths(intercept),
     ]),
   ].filter((value): value is string => typeof value === "string");
 }

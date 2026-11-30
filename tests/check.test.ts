@@ -12,6 +12,8 @@ import {
   formatReport,
   type CheckResult,
 } from "../packages/vinext/src/check.js";
+import { appRouter } from "../packages/vinext/src/routing/app-router.js";
+import { pagesRouter } from "../packages/vinext/src/routing/pages-router.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -376,10 +378,7 @@ describe("analyzeConfig", () => {
     const items = analyzeConfig(tmpDir);
     expect(items.find((i) => i.name === "basePath")?.status).toBe("supported");
     expect(items.find((i) => i.name === "trailingSlash")?.status).toBe("supported");
-    // reactStrictMode is enforced for the Pages Router (client root wrapped in
-    // `<React.StrictMode>` when `true`) but the App Router is not yet wrapped,
-    // so the status is `partial`. See `packages/vinext/src/check.ts`.
-    expect(items.find((i) => i.name === "reactStrictMode")?.status).toBe("partial");
+    expect(items.find((i) => i.name === "reactStrictMode")?.status).toBe("supported");
   });
 
   it("detects partially supported webpack config", () => {
@@ -945,7 +944,7 @@ describe("analyzeConfig", () => {
     expect(status("reactCompiler")).toBe("partial");
     expect(status("experimental.reactCompiler")).toBe("partial");
     expect(status("modularizeImports")).toBe("partial");
-    expect(status("typedRoutes")).toBe("partial");
+    expect(status("typedRoutes")).toBe("supported");
     expect(status("compiler.styledComponents")).toBe("partial");
     expect(status("compiler.emotion")).toBe("partial");
     // A parent object without its own entry is not reported.
@@ -1034,6 +1033,38 @@ describe("checkLibraries", () => {
 
     const items = checkLibraries(tmpDir);
     expect(items).toHaveLength(0);
+  });
+
+  it("flags an installed React below the supported minimum", () => {
+    writeFile("package.json", JSON.stringify({ dependencies: { react: "19.1.5" } }));
+    writeFile(
+      "node_modules/react/package.json",
+      JSON.stringify({ name: "react", version: "19.1.5", main: "index.js" }),
+    );
+    writeFile("node_modules/react/index.js", "module.exports = {};");
+    writeFile(
+      "node_modules/react-dom/package.json",
+      JSON.stringify({ name: "react-dom", version: "19.1.5", main: "index.js" }),
+    );
+    writeFile("node_modules/react-dom/index.js", "module.exports = {};");
+
+    const items = checkLibraries(tmpDir);
+    const react = items.find((i) => i.name === "react");
+    expect(react?.status).toBe("unsupported");
+    expect(react?.detail).toContain("react 19.1.5");
+    expect(react?.detail).toContain("react-dom 19.1.5");
+    expect(react?.detail).toContain("19.3.1");
+  });
+
+  it("does not flag an installed React at the supported minimum", () => {
+    writeFile("package.json", JSON.stringify({ dependencies: { react: "19.3.1" } }));
+    writeFile(
+      "node_modules/react/package.json",
+      JSON.stringify({ name: "react", version: "19.3.1", main: "index.js" }),
+    );
+    writeFile("node_modules/react/index.js", "module.exports = {};");
+
+    expect(checkLibraries(tmpDir).find((i) => i.name === "react")).toBeUndefined();
   });
 
   it("detects supported libraries", () => {
@@ -1652,8 +1683,8 @@ describe("checkConventions", () => {
     const items = checkConventions(tmpDir);
     const vt = items.find((i) => i.name.includes("ViewTransition"));
     expect(vt).toBeDefined();
-    expect(vt?.status).toBe("partial");
-    expect(vt?.detail).toContain("passthrough fallback");
+    expect(vt?.status).toBe("supported");
+    expect(vt?.detail).toContain("React 19.3");
     expect(vt?.files).toHaveLength(1);
   });
 
@@ -2258,8 +2289,9 @@ describe("formatReport", () => {
     expect(report).toContain("app/page.tsx");
   });
 
+  // ViewTransition is fully supported now, so a partial import stands in.
   it("lists affected files under partial items", () => {
-    writeFile("components/Fade.tsx", `import { ViewTransition } from "react";`);
+    writeFile("components/Status.tsx", `import { useOffline } from "next/offline";`);
     writeFile("app/page.tsx", `export default function Home() { return <div/>; }`);
     writeFile("package.json", JSON.stringify({ type: "module", dependencies: {} }));
 
@@ -2267,8 +2299,8 @@ describe("formatReport", () => {
     const report = formatReport(result);
 
     expect(report).toContain("Partial support");
-    expect(report).toContain("ViewTransition");
-    expect(report).toContain("components/Fade.tsx");
+    expect(report).toContain("next/offline");
+    expect(report).toContain("components/Status.tsx");
   });
 
   it("shows partial support section when there are partial items", () => {
@@ -2377,12 +2409,51 @@ describe("formatReport", () => {
 
 // ── Integration: running against fixtures ──────────────────────────────────
 
+// With `ts` as a page extension the route scanners skip declaration pages
+// (Next.js createPagesMapping), but layouts and boundary files like
+// layout.d.ts / loading.d.ts still resolve through the explicit `d.ts`
+// extension.
+describe("integration: declaration files with a d.ts page extension", () => {
+  const fixtureDir = path.resolve(
+    import.meta.dirname,
+    "./fixtures/check-declaration-page-extensions",
+  );
+
+  it("reports the App Router files runtime discovery uses", async () => {
+    const routes = await appRouter(path.join(fixtureDir, "app"), ["ts", "d.ts"]);
+    expect(routes.map((route) => route.pattern)).toEqual(["/"]);
+    expect(routes[0]!.loadingPath).toMatch(/loading\.d\.ts$/);
+    expect(routes[0]!.layouts).toEqual([expect.stringMatching(/layout\.d\.ts$/)]);
+    // Slot page probes skip declaration files like the page scanner.
+    expect(routes[0]!.parallelSlots.map((slot) => slot.pagePath)).toEqual([]);
+
+    const names = checkConventions(fixtureDir).map((item) => item.name);
+    expect(names).toContain("1 page(s)");
+    expect(names).toContain("1 layout(s)");
+    expect(names).toContain("1 loading boundary(ies)");
+  });
+});
+
 describe("integration: pages-basic fixture", () => {
   const fixtureDir = path.resolve(import.meta.dirname, "./fixtures/pages-basic");
 
   it("detects Pages Router conventions", () => {
     const items = checkConventions(fixtureDir);
     expect(items.find((i) => i.name === "Pages Router (pages/)")).toBeDefined();
+  });
+
+  it("counts the pages the Pages Router scanner discovers", async () => {
+    // pages/declaration-file.d.ts is not a page (Next.js 404-page e2e test).
+    // Same pageExtensions as the fixture's next.config.mjs.
+    const routes = await pagesRouter(path.join(fixtureDir, "pages"), [
+      "js",
+      "jsx",
+      "ts",
+      "tsx",
+      "mdx",
+    ]);
+    const items = checkConventions(fixtureDir);
+    expect(items.find((i) => i.name.endsWith(" page(s)"))?.name).toBe(`${routes.length} page(s)`);
   });
 
   it("detects config options from next.config.mjs", () => {

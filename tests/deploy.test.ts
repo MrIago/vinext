@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vite-plus/test";
 import fs from "node:fs";
 import path from "node:path";
@@ -39,6 +40,7 @@ import {
   detectPackageManagerName,
   detectProject,
   findInNodeModules,
+  formatCloudflareViteEnvironmentError,
   formatMissingCloudflarePluginError,
   getMissingDeps,
   hasWranglerConfig,
@@ -717,6 +719,12 @@ describe("cf Build Output deployment", () => {
     expect(resolveViteBuildMode("wrangler", "staging")).toBe("production");
   });
 
+  it("builds Wrangler projects in the --mode Vite mode, independent of the Wrangler environment", () => {
+    expect(resolveViteBuildMode("wrangler", "staging", "staging")).toBe("staging");
+    expect(resolveViteBuildMode("wrangler", undefined, "qa")).toBe("qa");
+    expect(resolveViteBuildMode("wrangler", "staging", undefined)).toBe("production");
+  });
+
   it("selects cf for typed Cloudflare configs and Wrangler for legacy configs", () => {
     expect(resolveDeploymentTool(tmpDir)).toBe("wrangler");
     writeFile(tmpDir, "wrangler.jsonc", "{}");
@@ -1315,6 +1323,22 @@ describe("parseDeployArgs", () => {
     expect(parsed.skipBuild).toBe(true);
     expect(parsed.dryRun).toBe(true);
     expect(parsed.verbose).toBe(true);
+  });
+
+  it("parses --mode for Wrangler deploys and rejects an empty mode", () => {
+    expect(parseDeployArgs([]).mode).toBeUndefined();
+    expect(parseDeployArgs(["--env", "staging", "--mode", "staging"])).toMatchObject({
+      env: "staging",
+      mode: "staging",
+    });
+    expect(() => parseDeployArgs(["--mode="])).toThrow("--mode requires a non-empty value.");
+    expect(() => parseDeployArgs(["--mode", " "])).toThrow("--mode requires a non-empty value.");
+  });
+
+  it("documents --mode only for Wrangler config projects", () => {
+    expect(formatDeployHelp("wrangler")).toContain("--mode <mode>");
+    expect(formatDeployHelp("wrangler")).toContain("deploy --env staging --mode staging");
+    expect(formatDeployHelp("cf")).not.toContain("--mode");
   });
 
   it("offers the Wrangler-only --name and --config flags only for Wrangler config projects", () => {
@@ -3577,6 +3601,24 @@ describe("formatMissingCloudflarePluginError", () => {
   });
 });
 
+describe("formatCloudflareViteEnvironmentError", () => {
+  it("names the environment cloudflare() picked and the exact fix", () => {
+    const msg = formatCloudflareViteEnvironmentError({
+      workerEnvironments: ["my_app"],
+      configFile: "/project/vite.config.ts",
+    });
+    expect(msg).toMatch(/^\[vinext\] /);
+    expect(msg).toContain('"my_app" environment, not "rsc"');
+    expect(msg).toContain("/project/vite.config.ts");
+    expect(msg).toContain('viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] }');
+  });
+
+  it("falls back to 'your Vite config' without a configFile", () => {
+    const msg = formatCloudflareViteEnvironmentError({ workerEnvironments: [] });
+    expect(msg).toContain("your Vite config");
+  });
+});
+
 // ─── ensureESModule ──────────────────────────────────────────────────────────
 
 describe("ensureESModule", () => {
@@ -3644,6 +3686,36 @@ describe("renameCJSConfigs", () => {
 
     const renamed = renameCJSConfigs(tmpDir);
     expect(renamed).toEqual([["tailwind.config.js", "tailwind.config.cjs"]]);
+  });
+
+  // Next.js loads next.config.js as an ES module once the package is one, and
+  // reads no next.config.cjs, so a CommonJS config moves there behind a
+  // next.config.mjs that loads it. Next.js's harness failed on the CommonJS
+  // configs of on-demand-prerender-error-boundary, compression, use-offline
+  // and concurrent-router-queue after vinext init.
+  it("keeps a CommonJS next.config.js loadable behind a next.config.mjs", async () => {
+    writeFile(tmpDir, "package.json", JSON.stringify({ type: "module" }));
+    writeFile(
+      tmpDir,
+      "next.config.js",
+      `const path = require("node:path");\nmodule.exports = { distDir: path.join("build") };`,
+    );
+
+    const renamed = renameCJSConfigs(tmpDir);
+    expect(renamed).toEqual([["next.config.js", "next.config.cjs"]]);
+    expect(fs.existsSync(path.join(tmpDir, "next.config.js"))).toBe(false);
+    const config = await import(pathToFileURL(path.join(tmpDir, "next.config.mjs")).href);
+    expect(config.default).toEqual({ distDir: "build" });
+  });
+
+  it("leaves an ES module or an already-split next.config alone", () => {
+    writeFile(tmpDir, "next.config.js", "export default { reactStrictMode: true };");
+    expect(renameCJSConfigs(tmpDir)).toEqual([]);
+
+    writeFile(tmpDir, "next.config.js", "module.exports = {};");
+    writeFile(tmpDir, "next.config.mjs", "export default {};");
+    expect(renameCJSConfigs(tmpDir)).toEqual([]);
+    expect(fs.existsSync(path.join(tmpDir, "next.config.js"))).toBe(true);
   });
 
   it("does not rename ESM config files", () => {

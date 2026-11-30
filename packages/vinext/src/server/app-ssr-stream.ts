@@ -12,7 +12,10 @@ import {
   RSC_EMBEDDED_BINARY_CHUNK,
   type RscEmbeddedChunk,
 } from "./app-rsc-embedded-chunks.js";
-import { NAVIGATION_RUNTIME_SYMBOL_DESCRIPTION } from "../client/browser-globals.js";
+import {
+  INLINE_FONT_HREFS_ATTRIBUTE,
+  NAVIGATION_RUNTIME_SYMBOL_DESCRIPTION,
+} from "../client/browser-globals.js";
 import { getVinextRscCompatibilityId } from "./app-rsc-cache-busting.js";
 
 // An embedded chunk before it's written: valid UTF-8 stays as bytes.
@@ -564,7 +567,7 @@ function htmlAttributeHasToken(tag: string, name: string, token: string): boolea
   return htmlTokenListContains(getHtmlAttribute(tag, name), token);
 }
 
-function getInlineCss(manifest: InlineCssManifest, href: string): string | null {
+export function getInlineCss(manifest: InlineCssManifest, href: string): string | null {
   if (Object.prototype.hasOwnProperty.call(manifest, href)) {
     return manifest[href] ?? "";
   }
@@ -696,11 +699,18 @@ function replaceLinkTagsOutsideRawText(
   );
 }
 
+/**
+ * `prependFontHrefs` names the next/font stylesheets `prependCss` holds. The
+ * `<style>` that takes them carries them in `data-vinext-inline-fonts`, so the
+ * browser's route font insertion (shims/route-fonts.tsx) knows the document
+ * already has them, as it knows a linked stylesheet by its `<link>`.
+ */
 export function rewriteInlineCssStylesheetLinks(
   html: string,
   inlineCssManifest: InlineCssManifest | undefined,
   prependCss: string,
   ssrScriptNonce: string | undefined,
+  prependFontHrefs = "",
 ): InlineCssRewriteResult {
   if (!inlineCssManifest || Object.keys(inlineCssManifest).length === 0) {
     return { html, consumedPrependCss: false };
@@ -728,9 +738,13 @@ export function rewriteInlineCssStylesheetLinks(
     const shouldPrependCss = !consumedPrependCss && prependCss.length > 0 && canPrependCss(css);
     const cssPrefix = shouldPrependCss ? `${prependCss}\n` : "";
     consumedPrependCss ||= cssPrefix.length > 0;
+    const fontHrefsAttr =
+      shouldPrependCss && prependFontHrefs
+        ? ` ${INLINE_FONT_HREFS_ATTRIBUTE}="${escapeHtmlAttr(prependFontHrefs)}"`
+        : "";
 
     return (
-      `<style data-vinext-inline-css${nonceAttr}` +
+      `<style data-vinext-inline-css${nonceAttr}${fontHrefsAttr}` +
       ` data-precedence="${escapeHtmlAttr(precedence)}"` +
       ` data-href="${escapeHtmlAttr(href)}">` +
       `${escapeStyleText(cssPrefix + css)}</style>`
@@ -831,6 +845,12 @@ function indexOfAsciiBytes(bytes: Uint8Array, pattern: Uint8Array, from: number)
  *    happen before resource hints to be useful, so the safer behaviour is
  *    to no-op and let the user-rendered Script (in its source-order
  *    position) ship as-is.
+ *
+ * `mode` is "prelude" for a PPR shell's stored prelude, which keeps neither
+ * the payload nor the document's end, and "resume" for the HTML that resumes
+ * it, whose head the prelude already sent. A resume reads
+ * `injectAfterHeadOpenHTML` before each batch instead, so it should return
+ * only what it hasn't returned before.
  */
 export function createTickBufferedTransform(
   rscEmbed: RscEmbedTransform,
@@ -840,12 +860,15 @@ export function createTickBufferedTransform(
   inlineCssPrependCss = "",
   inlineCssPrependFallbackHTML = "",
   inlineCssScriptNonce?: string,
+  mode: "document" | "prelude" | "resume" = "document",
+  inlineCssPrependFontHrefs = "",
 ): TransformStream<Uint8Array, Uint8Array> {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   const insertsPerFlush = typeof injectHTML === "function";
-  let injected = false;
-  let preHeadInjected = false;
+  const isPrelude = mode === "prelude";
+  let injected = mode === "resume";
+  let preHeadInjected = mode === "resume";
   let suffixStripped = false;
   let buffered: string[] = [];
   // Fizz's bytes for `buffered`, kept so text the transform leaves unchanged
@@ -987,6 +1010,13 @@ export function createTickBufferedTransform(
     }
     if (!split.complete) return;
 
+    if (mode === "resume") {
+      // The prelude sent the head, so a beforeInteractive Script a resumed
+      // hole renders goes ahead of the batch that renders it.
+      const insertion = readPreHeadInsertion();
+      if (insertion) controller.enqueue(encoder.encode(insertion));
+    }
+
     if (injected && insertsPerFlush) {
       // Emit newly collected server-inserted HTML before the next Fizz HTML
       // batch so CSS-in-JS styles precede the elements they style.
@@ -999,6 +1029,7 @@ export function createTickBufferedTransform(
           inlineCssManifest,
           inlineCssPrependCss,
           inlineCssScriptNonce,
+          inlineCssPrependFontHrefs,
         )
       : { html: split.complete, consumedPrependCss: false };
     if (inlineCssResult.consumedPrependCss) {
@@ -1066,7 +1097,7 @@ export function createTickBufferedTransform(
         try {
           flushBuffered(controller);
 
-          const rscScripts = rscEmbed.flush();
+          const rscScripts = isPrelude ? null : rscEmbed.flush();
           if (rscScripts) {
             controller.enqueue(rscScripts);
           }
@@ -1098,6 +1129,8 @@ export function createTickBufferedTransform(
       } else if (insertsPerFlush) {
         emitInsertion(controller);
       }
+
+      if (isPrelude) return;
 
       controller.enqueue(await rscEmbed.finalize());
 

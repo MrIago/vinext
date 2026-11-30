@@ -1514,6 +1514,74 @@ describe("prerenderApp — default mode (app-basic)", () => {
     expect(fs.existsSync(path.join(outDir, "error-server-test.html"))).toBe(false);
   });
 
+  // Ported from Next.js: test/e2e/prerendered-http-status-codes/index.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/prerendered-http-status-codes/index.test.ts
+  describe("HTTP errors a prerender throws", () => {
+    const base = "/nextjs-compat/prerendered-http-status-codes";
+    const readHtml = (route: string) =>
+      fs.readFileSync(path.join(outDir, `${route.slice(1)}.html`), "utf8");
+
+    it.each([
+      { route: "unauthorized", status: 401, location: undefined },
+      { route: "forbidden", status: 403, location: undefined },
+      { route: "not-found", status: 404, location: undefined },
+      { route: "redirect", status: 307, location: "/" },
+      { route: "permanent-redirect", status: 308, location: "/" },
+    ])("writes $status for $route inside Suspense, keeping the layout and fallback", (c) => {
+      const route = `${base}/with-suspense/${c.route}`;
+      const result = findRoute(results, route);
+      expect(result).toMatchObject({ status: "rendered", responseStatus: c.status });
+      if (result?.status !== "rendered") throw new Error("expected the page to render");
+      expect(result.headers?.location).toBe(c.location);
+      const html = readHtml(route);
+      expect(html).toContain('<h1 id="layout">Shared layout</h1>');
+      expect(html).toContain('<p id="suspense-fallback">Loading...</p>');
+    });
+
+    it.each([
+      { route: "unauthorized", status: 401, location: undefined },
+      { route: "forbidden", status: 403, location: undefined },
+      { route: "not-found", status: 404, location: undefined },
+      { route: "redirect", status: 307, location: "/" },
+      { route: "permanent-redirect", status: 308, location: "/" },
+    ])("writes $status for $route outside Suspense", (c) => {
+      const result = findRoute(results, `${base}/without-suspense/${c.route}`);
+      expect(result).toMatchObject({ status: "rendered", responseStatus: c.status });
+      if (result?.status !== "rendered") throw new Error("expected the page to render");
+      expect(result.headers?.location).toBe(c.location);
+    });
+
+    // A request-time render streams its 200 before the error.
+    it("leaves a notFound() after connection() to the request", () => {
+      expect(findRoute(results, `${base}/with-suspense/dynamic-not-found`)).toMatchObject({
+        status: "skipped",
+        reason: "dynamic",
+      });
+    });
+
+    describe.each(["suspense", "root"])("with the second error caught at %s", (boundary) => {
+      it.each([
+        ["not-found", "forbidden", 404, undefined],
+        ["forbidden", "not-found", 403, undefined],
+        ["unauthorized", "redirect", 307, "/second"],
+        ["redirect", "not-found", 307, "/first"],
+        ["redirect", "permanent-redirect", 307, "/first"],
+      ] as const)("%s then %s answers %i", (first, second, status, location) => {
+        const route = `${base}/precedence/${first}/${second}/${boundary}`;
+        const result = findRoute(results, route);
+        expect(result).toMatchObject({ status: "rendered", responseStatus: status });
+        if (result?.status !== "rendered") throw new Error("expected the page to render");
+        expect(result.headers?.location).toBe(location);
+        if (boundary === "suspense") {
+          const html = readHtml(route);
+          expect(html).toContain('<h1 id="precedence-layout">HTTP error precedence</h1>');
+          expect(html).toContain('<p id="first-fallback">First fallback</p>');
+          expect(html).toContain('<p id="second-fallback">Second fallback</p>');
+        }
+      });
+    });
+  });
+
   // ── Static routes with explicit config ────────────────────────────────────
 
   it("renders force-static page", () => {
@@ -1859,22 +1927,22 @@ describe("prerenderApp — default mode (app-basic)", () => {
   // Ported from Next.js: test/e2e/app-dir/rsc-redirect/rsc-redirect.test.ts
   // ('should get 307 status code for document request')
   //
-  // A speculative prerender of a route that calls `redirect()` must not
-  // follow the redirect server-side and cache the destination's HTML under
-  // the redirecting URL. Doing so makes the prod server reply with 200 and
-  // the destination's body on every document request to the redirecting
-  // route, instead of emitting an HTTP 307 with a Location header.
+  // A prerender of a route that calls `redirect()` must not follow the
+  // redirect server-side and cache the destination's HTML under the
+  // redirecting URL, which would make the prod server reply with 200 and the
+  // destination's body (#1530). As in Next.js's build, which prerenders a
+  // route without segment config too, it writes the redirect itself: a 307
+  // with its location.
   //
   // See: https://github.com/cloudflare/vinext/issues/1530
-  it("skips /redirect-test instead of capturing the destination HTML", () => {
+  it("writes /redirect-test as its redirect instead of the destination HTML", () => {
     const r = findRoute(results, "/redirect-test");
-    expect(r).toBeDefined();
-    expect(r?.status).toBe("skipped");
-    // No HTML/RSC must be written for the redirecting route — otherwise the
-    // prod server serves the cached destination body with status 200 for
-    // every document request to /redirect-test.
-    expect(fs.existsSync(path.join(outDir, "redirect-test.html"))).toBe(false);
-    expect(fs.existsSync(path.join(outDir, "redirect-test.rsc"))).toBe(false);
+    expect(r).toMatchObject({ status: "rendered", responseStatus: 307 });
+    if (r?.status !== "rendered") throw new Error("expected /redirect-test to render");
+    expect(r.headers?.location).toBe("/about");
+    expect(fs.readFileSync(path.join(outDir, "redirect-test.html"), "utf8")).not.toContain(
+      "This is the about page.",
+    );
   });
 
   // As in Next.js's build, a page's special error that escapes the shell is
@@ -1904,12 +1972,44 @@ describe("prerenderApp — default mode (app-basic)", () => {
     },
   );
 
-  // A Suspense boundary caught the special error, so the shell rendered.
-  it("writes a special error caught under loading.tsx as a 200", () => {
-    const r = findRoute(results, "/nextjs-compat/isr-special-error/loading-not-found");
-    expect(r).toMatchObject({ status: "rendered", revalidate: 60 });
-    expect(r).not.toHaveProperty("responseStatus");
-  });
+  // A Suspense boundary caught the special error, so the shell rendered. As in
+  // Next.js's build, the page is written with the error's status and location,
+  // beside the fallback it rendered and the page's RSC payload.
+  // Ported from Next.js: test/e2e/prerendered-http-status-codes/index.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/prerendered-http-status-codes/index.test.ts
+  it.each([
+    {
+      route: "/nextjs-compat/isr-special-error/loading-not-found",
+      responseStatus: 404,
+      location: undefined,
+      digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+    },
+    {
+      route: "/nextjs-compat/isr-special-error/loading-redirect",
+      responseStatus: 307,
+      location: "/nextjs-compat/nav-redirect-result",
+      digest: "NEXT_REDIRECT;",
+    },
+    {
+      route: "/nextjs-compat/isr-special-error/rsc-first-suspense-not-found",
+      responseStatus: 404,
+      location: undefined,
+      digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+    },
+  ])(
+    "writes $route's special error a Suspense boundary caught with status $responseStatus",
+    ({ route, responseStatus, location, digest }) => {
+      const r = findRoute(results, route);
+      expect(r).toMatchObject({ status: "rendered", revalidate: 60, responseStatus });
+      if (r?.status !== "rendered") throw new Error(`expected ${route} to render`);
+      expect(r.headers?.location).toBe(location);
+      const html = fs.readFileSync(path.join(outDir, `${route.slice(1)}.html`), "utf8");
+      expect(html).toContain("<p>loading</p>");
+      expect(html).toContain(`data-dgst="${digest}`);
+      const rsc = fs.readFileSync(path.join(outDir, `${route.slice(1)}.rsc`), "utf8");
+      expect(rsc).toContain(digest);
+    },
+  );
 
   // ── API routes — always skipped ────────────────────────────────────────────
 
@@ -2990,6 +3090,20 @@ describe("routeStaticParamSets", () => {
     ).toThrow('Missing: "b".');
   });
 
+  // Ported from Next.js: test/e2e/app-dir/ensure-static-navigation
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/ensure-static-navigation/ensure-static-navigation.test.ts
+  it("rejects incomplete sets of an ensureStatic = navigation page", () => {
+    expect(() =>
+      routeStaticParamSets(
+        { pattern: "/default/static-params-incomplete/:slug/:snail" },
+        [{ slug: "123" }],
+        { ensureStaticNavigation: true },
+      ),
+    ).toThrow(
+      'Page "/default/static-params-incomplete/[slug]/[snail]": `generateStaticParams()` returned incomplete params. Routes using `ensureStatic = "navigation"` must return every dynamic route parameter. Missing: "snail".',
+    );
+  });
+
   // Next.js's message for a present undefined required param, which the
   // discovery endpoints keep through JSON (prerender-static-params-json.ts).
   it("rejects a required param set to undefined with Next.js's message", () => {
@@ -3038,10 +3152,20 @@ describe("routeStaticParamSets", () => {
 describe("prerenderApp — cacheComponents PPR fallback-shell artifacts", () => {
   async function prerenderDynamicRootParamRoute(
     cacheComponents: boolean,
-    experimentalFallbackShells = false,
+    fallbackShellState?: string,
+    previousFallbackPostponed?: string,
+    staticParamsFor: (pattern: string | null) => unknown = () => [{ locale: "en", slug: "hello" }],
+    withRoutes?: (routes: AppRoute[]) => void,
   ) {
     const root = tmpDir("vinext-prerender-ppr-shell-");
     const outDir = path.join(root, "out");
+    if (previousFallbackPostponed !== undefined) {
+      fs.mkdirSync(path.join(outDir, "en", "blog"), { recursive: true });
+      fs.writeFileSync(
+        path.join(outDir, "en", "blog", "[slug].postponed"),
+        previousFallbackPostponed,
+      );
+    }
     const appDir = path.join(root, "app");
     const pageDir = path.join(appDir, "[locale]", "blog", "[slug]");
     fs.mkdirSync(pageDir, { recursive: true });
@@ -3059,7 +3183,7 @@ describe("prerenderApp — cacheComponents PPR fallback-shell artifacts", () => 
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (url.pathname === "/__vinext/prerender/static-params") {
         res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify([{ locale: "en", slug: "hello" }]));
+        res.end(JSON.stringify(staticParamsFor(url.searchParams.get("pattern"))));
         return;
       }
       if (url.pathname === "/__vinext_nonexistent_for_404__") {
@@ -3070,13 +3194,17 @@ describe("prerenderApp — cacheComponents PPR fallback-shell artifacts", () => 
 
       renderedPaths.push(url.pathname);
       res.setHeader("content-type", "text/html");
+      const isFallbackShell = url.pathname === "/en/blog/[slug]";
       res.end(
-        "<html><body>" +
+        "<!DOCTYPE html><html><body>" +
           runtimeRscChunkScript(
             `0:["$","div",null,{"children":${JSON.stringify(url.pathname)}}]\n`,
           ) +
           runtimeRscDoneScript() +
-          "</body></html>",
+          "</body></html>" +
+          (isFallbackShell && fallbackShellState !== undefined
+            ? `<!--vinext-ppr-shell-state:${fallbackShellState}-->`
+            : ""),
       );
     });
 
@@ -3086,65 +3214,38 @@ describe("prerenderApp — cacheComponents PPR fallback-shell artifacts", () => 
       const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
       const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
       const routes = await appRouter(appDir);
+      withRoutes?.(routes);
       const config = await resolveNextConfig({ cacheComponents });
 
-      const previousExperimentalFallbackShells =
-        process.env.__VINEXT_EXPERIMENTAL_PPR_FALLBACK_SHELLS;
-      if (experimentalFallbackShells) {
-        process.env.__VINEXT_EXPERIMENTAL_PPR_FALLBACK_SHELLS = "1";
-      } else {
-        delete process.env.__VINEXT_EXPERIMENTAL_PPR_FALLBACK_SHELLS;
-      }
+      const result = await prerenderApp({
+        mode: "default",
+        rscBundlePath: path.join(root, "dist", "server", "index.js"),
+        routes,
+        outDir,
+        config,
+        _prodServer: { port },
+      });
 
-      let result;
-      try {
-        result = await prerenderApp({
-          mode: "default",
-          rscBundlePath: path.join(root, "dist", "server", "index.js"),
-          routes,
-          outDir,
-          config,
-          _prodServer: { port },
-        });
-      } finally {
-        if (previousExperimentalFallbackShells === undefined) {
-          delete process.env.__VINEXT_EXPERIMENTAL_PPR_FALLBACK_SHELLS;
-        } else {
-          process.env.__VINEXT_EXPERIMENTAL_PPR_FALLBACK_SHELLS =
-            previousExperimentalFallbackShells;
-        }
-      }
+      const readOutput = (file: string) => {
+        const filePath = path.join(outDir, "en", "blog", file);
+        return fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : null;
+      };
 
-      const fallbackHtmlPath = path.join(outDir, "en", "blog", "[slug].html");
-      const fallbackHtml = fs.existsSync(fallbackHtmlPath)
-        ? fs.readFileSync(fallbackHtmlPath, "utf8")
-        : null;
-
-      return { fallbackHtml, renderedPaths, routes: result.routes };
+      return {
+        fallbackHtml: readOutput("[slug].html"),
+        fallbackPostponed: readOutput("[slug].postponed"),
+        renderedPaths,
+        routes: result.routes,
+      };
     } finally {
       await closeServer(server);
       fs.rmSync(root, { recursive: true, force: true });
     }
   }
 
-  it("does not queue incomplete fallback-shell artifacts by default", async () => {
-    const { renderedPaths, routes } = await prerenderDynamicRootParamRoute(true);
-
-    expect(findRoute(routes, "/en/blog/hello")).toMatchObject({
-      route: "/:locale/blog/:slug",
-      path: "/en/blog/hello",
-      status: "rendered",
-    });
-    expect(findRoute(routes, "/en/blog/[slug]")).toBeUndefined();
-    expect(renderedPaths).toContain("/en/blog/hello");
-    expect(renderedPaths).not.toContain("/en/blog/[slug]");
-  });
-
-  it("queues fallback-shell artifacts only with the internal opt-in", async () => {
-    const { fallbackHtml, renderedPaths, routes } = await prerenderDynamicRootParamRoute(
-      true,
-      true,
-    );
+  it("queues fallback-shell artifacts with cacheComponents", async () => {
+    const { fallbackHtml, fallbackPostponed, renderedPaths, routes } =
+      await prerenderDynamicRootParamRoute(true);
 
     expect(findRoute(routes, "/en/blog/hello")).toMatchObject({
       route: "/:locale/blog/:slug",
@@ -3159,6 +3260,252 @@ describe("prerenderApp — cacheComponents PPR fallback-shell artifacts", () => 
     });
     expect(renderedPaths).toEqual(expect.arrayContaining(["/en/blog/hello", "/en/blog/[slug]"]));
     expect(fallbackHtml).toContain("<!--vinext-ppr-dynamic-fallback-shell-->");
+    // Without a state to resume from, the shell keeps only its generated params.
+    expect(fallbackPostponed).not.toContain("replayNodes");
+  });
+
+  it.each([
+    ["no generateStaticParams", null],
+    ["an empty generateStaticParams", []],
+  ])(
+    "keeps the layout's root params in the fallback shells of a page with %s",
+    async (_label, pageStaticParams) => {
+      const { parseAppPprShellState } =
+        await import("../packages/vinext/src/server/app-ppr-fallback-shell.js");
+      const { fallbackHtml, fallbackPostponed, renderedPaths } =
+        await prerenderDynamicRootParamRoute(true, undefined, undefined, (pattern) =>
+          pattern === "layouts:[locale]" ? [{ locale: "en" }] : pageStaticParams,
+        );
+
+      expect(renderedPaths).toContain("/en/blog/[slug]");
+      expect(fallbackHtml).toContain("<!--vinext-ppr-dynamic-fallback-shell-->");
+      // The shell records the layout's params, so a request under `en` uses it.
+      expect(parseAppPprShellState(fallbackPostponed ?? undefined)?.generated).toEqual([
+        { locale: "en" },
+      ]);
+    },
+  );
+
+  // Ported from Next.js: test/e2e/app-dir/ensure-static-navigation and
+  // test/e2e/app-dir/ensure-static-navigation-runtime
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/ensure-static-navigation/ensure-static-navigation.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/ensure-static-navigation-runtime/ensure-static-navigation-runtime.test.ts
+  describe('ensureStatic = "navigation"', () => {
+    const makeEnsureStatic = (routes: AppRoute[]) => {
+      for (const route of routes) {
+        if (!route.pagePath) continue;
+        fs.writeFileSync(
+          route.pagePath,
+          'export const ensureStatic = "navigation";\nexport default function Page() { return null; }\n',
+        );
+      }
+    };
+
+    it("prerenders its generated params without fallback shells", async () => {
+      const { renderedPaths, routes } = await prerenderDynamicRootParamRoute(
+        true,
+        undefined,
+        undefined,
+        undefined,
+        makeEnsureStatic,
+      );
+      expect(findRoute(routes, "/en/blog/hello")).toMatchObject({ status: "rendered" });
+      expect(renderedPaths).toEqual(["/en/blog/hello"]);
+    });
+
+    it.each([
+      [
+        "no generateStaticParams",
+        null,
+        'Page "/[locale]/blog/[slug]": `ensureStatic = "navigation"` requires an exported `generateStaticParams()` function.',
+      ],
+      [
+        "an empty generateStaticParams",
+        [],
+        "When using Cache Components, all `generateStaticParams` functions must return at least one result.",
+      ],
+    ])("fails the build with %s", async (_label, staticParams, message) => {
+      const { renderedPaths, routes } = await prerenderDynamicRootParamRoute(
+        true,
+        undefined,
+        undefined,
+        () => staticParams,
+        makeEnsureStatic,
+      );
+      expect(routes).toContainEqual(
+        expect.objectContaining({
+          error: expect.stringContaining(message),
+          fatal: true,
+          route: "/:locale/blog/:slug",
+          status: "error",
+        }),
+      );
+      expect(renderedPaths.filter((pathname) => pathname.includes("blog"))).toEqual([]);
+    });
+
+    it("fails the build when its layouts generate only some of its params", async () => {
+      const { routes } = await prerenderDynamicRootParamRoute(
+        true,
+        undefined,
+        undefined,
+        (pattern) => (pattern === "layouts:[locale]" ? [{ locale: "en" }] : null),
+        makeEnsureStatic,
+      );
+      expect(routes).toContainEqual(
+        expect.objectContaining({
+          error: expect.stringContaining('Missing: "slug".'),
+          fatal: true,
+          status: "error",
+        }),
+      );
+    });
+  });
+
+  it("writes a fallback shell's state beside it, out of the served HTML, with its generated params", async () => {
+    const { formatAppPprShellState, parseAppPprShellState } =
+      await import("../packages/vinext/src/server/app-ppr-fallback-shell.js");
+    const resumeDataCache = JSON.stringify({ cache: { key: { body: "e30=" } }, fetch: {} });
+    const state = formatAppPprShellState({
+      prelude: true,
+      postponed: { replayNodes: [] },
+      resumeDataCache,
+      generated: null,
+    });
+    const { fallbackHtml, fallbackPostponed } = await prerenderDynamicRootParamRoute(true, state);
+
+    expect(fallbackHtml).not.toContain("vinext-ppr-shell-state");
+    expect(parseAppPprShellState(fallbackPostponed ?? undefined)).toEqual({
+      prelude: true,
+      postponed: { replayNodes: [] },
+      resumeDataCache,
+      generated: [{ locale: "en", slug: "hello" }],
+    });
+  });
+
+  it("records only the generated params that agree with the values a fallback shell keeps", async () => {
+    const { formatAppPprShellState, parseAppPprShellState } =
+      await import("../packages/vinext/src/server/app-ppr-fallback-shell.js");
+    const state = formatAppPprShellState({
+      prelude: true,
+      postponed: { replayNodes: [] },
+      resumeDataCache: null,
+      generated: null,
+    });
+    const { fallbackPostponed } = await prerenderDynamicRootParamRoute(
+      true,
+      state,
+      undefined,
+      (pattern) =>
+        pattern === "layouts:[locale]"
+          ? [{ locale: "en" }, { locale: "fr" }]
+          : [{ slug: "hello" }, { slug: "world" }],
+    );
+
+    expect(parseAppPprShellState(fallbackPostponed ?? undefined)?.generated).toEqual([
+      { locale: "en", slug: "hello" },
+      { locale: "en", slug: "world" },
+    ]);
+  });
+
+  // A param set that names an optional catch-all as undefined generates the
+  // path without it (build/static-paths/app.ts hadAllParamsGenerated), though
+  // JSON drops the property on its way from the static params endpoint.
+  it("records an optional catch-all generated as undefined", async () => {
+    const { parseAppPprShellState } =
+      await import("../packages/vinext/src/server/app-ppr-fallback-shell.js");
+    const root = tmpDir("vinext-prerender-ppr-optional-catch-all-");
+    const appDir = path.join(root, "app");
+    const outDir = path.join(root, "out");
+    fs.mkdirSync(path.join(appDir, "shop", "[[...path]]"), { recursive: true });
+    fs.writeFileSync(
+      path.join(appDir, "shop", "[[...path]]", "page.tsx"),
+      "export default function Page() { return null; }\n",
+    );
+    const renderedPaths: string[] = [];
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/__vinext/prerender/static-params") {
+        void handleAppPrerenderEndpoint(new Request(url), {
+          isPrerenderEnabled: () => true,
+          pathname: url.pathname,
+          staticParamsMap: {
+            "/shop/:path*": createAppPrerenderStaticParamsResolver([
+              () => [{ path: undefined }, { path: ["a"] }],
+            ]),
+          },
+        }).then(async (response) => {
+          res.statusCode = response?.status ?? 404;
+          res.end(await response?.text());
+        });
+        return;
+      }
+      renderedPaths.push(url.pathname);
+      res.setHeader("content-type", "text/html");
+      res.end(
+        "<!DOCTYPE html><html><body>" +
+          runtimeRscChunkScript(`0:["$","div",null,{}]\n`) +
+          runtimeRscDoneScript() +
+          "</body></html>",
+      );
+    });
+    const port = await listen(server);
+    try {
+      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      await prerenderApp({
+        mode: "default",
+        rscBundlePath: path.join(root, "dist", "server", "index.js"),
+        routes: await appRouter(appDir),
+        outDir,
+        config: await resolveNextConfig({ cacheComponents: true }),
+        _prodServer: { port },
+      });
+
+      expect(renderedPaths).toEqual(expect.arrayContaining(["/shop", "/shop/a"]));
+      const postponed = path.join(outDir, "shop", "[[...path]].postponed");
+      expect(parseAppPprShellState(fs.readFileSync(postponed, "utf8"))?.generated).toEqual([
+        { path: [] },
+        { path: ["a"] },
+      ]);
+    } finally {
+      await closeServer(server);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("records no generated params for a route with parallel slots, whose generators the build doesn't enumerate", async () => {
+    const { parseAppPprShellState } =
+      await import("../packages/vinext/src/server/app-ppr-fallback-shell.js");
+    const { fallbackPostponed } = await prerenderDynamicRootParamRoute(
+      true,
+      undefined,
+      undefined,
+      undefined,
+      (routes) => {
+        const route = routes.find((candidate) => candidate.pattern === "/:locale/blog/:slug")!;
+        route.parallelSlots = [{ name: "modal" } as AppRoute["parallelSlots"][number]];
+      },
+    );
+
+    expect(parseAppPprShellState(fallbackPostponed ?? undefined)?.generated).toBeNull();
+  });
+
+  it("replaces an earlier build's state, keeping only the generated params when the shell has none", async () => {
+    const { parseAppPprShellState } =
+      await import("../packages/vinext/src/server/app-ppr-fallback-shell.js");
+    const { fallbackPostponed } = await prerenderDynamicRootParamRoute(
+      true,
+      undefined,
+      JSON.stringify({ cache: { stale: { body: "e30=" } }, fetch: {} }),
+    );
+
+    expect(parseAppPprShellState(fallbackPostponed ?? undefined)).toEqual({
+      prelude: false,
+      postponed: null,
+      resumeDataCache: null,
+      generated: [{ locale: "en", slug: "hello" }],
+    });
   });
 
   it("does not queue fallback-shell artifacts when cacheComponents is disabled", async () => {

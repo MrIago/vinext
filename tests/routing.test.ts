@@ -18,6 +18,10 @@ import {
   type AppRoute,
 } from "../packages/vinext/src/routing/app-router.js";
 import { toSlash } from "pathslash";
+import {
+  routeSourceOptimizeEntries,
+  scanWithExtensions,
+} from "../packages/vinext/src/routing/file-matcher.js";
 
 /** Expected canonical (forward-slash) path for router-output assertions. */
 function canonical(base: string, relativePath = ""): string {
@@ -109,6 +113,60 @@ describe("pagesRouter - route discovery", () => {
     expect(aboutIndex).not.toBe(-1);
     expect(postIndex).not.toBe(-1);
     expect(aboutIndex).toBeLessThan(postIndex);
+  });
+
+  // Ported from Next.js: test/e2e/404-page/404-page.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/404-page/404-page.test.ts
+  // Next.js never treats TypeScript declaration files as pages
+  // (build/route-discovery.ts createPagesMapping, and Turbopack's
+  // crates/next-core/src/pages_structure.rs).
+  it("ignores TypeScript declaration files", async () => {
+    const routes = await pagesRouter(FIXTURE_DIR);
+
+    expect(routes.map((r) => r.pattern)).not.toContain("/declaration-file.d");
+    expect(routes.filter((r) => r.filePath.endsWith(".d.ts"))).toEqual([]);
+  });
+
+  // Webpack only skips declaration files when `ts` is a page extension
+  // (createPagesMapping), so an explicit `d.ts` page extension still routes them.
+  it("routes TypeScript declaration files when `ts` is not a page extension", async () => {
+    const routes = await pagesRouter(FIXTURE_DIR, ["d.ts"]);
+
+    expect(routes.map((r) => r.pattern)).toContain("/declaration-file");
+  });
+
+  // Webpack's app loader resolves layout.d.ts through pageExtensions, so only
+  // page and route scans skip declaration files.
+  it("keeps declaration files in layout scans", async () => {
+    const appDir = path.resolve(
+      import.meta.dirname,
+      "fixtures/check-declaration-page-extensions/app",
+    );
+    const scan = async (stem: string, options?: { keepDeclarationFiles?: boolean }) => {
+      const files: string[] = [];
+      for await (const file of scanWithExtensions(
+        stem,
+        appDir,
+        ["ts", "d.ts"],
+        undefined,
+        options,
+      )) {
+        files.push(file);
+      }
+      return files.sort();
+    };
+
+    expect(await scan("**/page")).toEqual(["page.ts"]);
+    expect(await scan("**/layout", { keepDeclarationFiles: true })).toEqual(["layout.d.ts"]);
+  });
+
+  // The dependency scan can't parse every declaration file, so none of them
+  // are optimizer entries.
+  it("keeps declaration files out of optimizer entries", () => {
+    expect(routeSourceOptimizeEntries("pages")).toEqual([
+      "pages/**/*.{tsx,jsx,js}",
+      "pages/**/!(.*|*.d).ts",
+    ]);
   });
 
   it("ignores _app.tsx and _document.tsx", async () => {
@@ -832,7 +890,9 @@ describe("appRouter - route discovery", () => {
       const routes = await appRouter(appDir);
       const patterns = routes.map((route) => route.pattern);
 
-      expect(patterns).toContain("/inbox");
+      // Strict route matching (Next.js's default since vercel/next.js#97397)
+      // drops /inbox too: its @modal slot renders nothing there.
+      expect(patterns).not.toContain("/inbox");
       expect(patterns).not.toContain("/inbox/profile");
       expect(matchAppRoute("/inbox/profile", routes)).toBeNull();
     });
@@ -879,6 +939,9 @@ describe("appRouter - route discovery", () => {
       });
       await mkdir(path.join(appDir, "photos", "[id]"), { recursive: true });
       await writeFile(path.join(appDir, "feed", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(path.join(appDir, "feed", "@modal", "default.tsx"), EMPTY_PAGE);
       await writeFile(path.join(appDir, "photos", "[id]", "page.tsx"), EMPTY_PAGE);
       await writeFile(
         path.join(appDir, "feed", "@modal", "(...)photos", "[...slug]", "edit", "page.tsx"),
@@ -891,7 +954,7 @@ describe("appRouter - route discovery", () => {
 
       expect(feedRoute).toBeDefined();
       const modalSlot = feedRoute!.parallelSlots.find((slot) => slot.name === "modal");
-      expect(modalSlot).toBeUndefined();
+      expect(modalSlot?.interceptingRoutes ?? []).toHaveLength(0);
     });
   });
 
@@ -903,6 +966,9 @@ describe("appRouter - route discovery", () => {
       });
       await mkdir(path.join(appDir, "photos", "[id]"), { recursive: true });
       await writeFile(path.join(appDir, "feed", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(path.join(appDir, "feed", "@modal", "default.tsx"), EMPTY_PAGE);
       await writeFile(path.join(appDir, "photos", "[id]", "page.tsx"), EMPTY_PAGE);
       await writeFile(
         path.join(appDir, "feed", "@modal", "(...)photos", "[[...slug]]", "edit", "page.tsx"),
@@ -915,7 +981,7 @@ describe("appRouter - route discovery", () => {
 
       expect(feedRoute).toBeDefined();
       const modalSlot = feedRoute!.parallelSlots.find((slot) => slot.name === "modal");
-      expect(modalSlot).toBeUndefined();
+      expect(modalSlot?.interceptingRoutes ?? []).toHaveLength(0);
     });
   });
 
@@ -927,6 +993,9 @@ describe("appRouter - route discovery", () => {
       });
       await mkdir(path.join(appDir, "photos", "[id]"), { recursive: true });
       await writeFile(path.join(appDir, "feed", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(path.join(appDir, "feed", "@modal", "default.tsx"), EMPTY_PAGE);
       await writeFile(path.join(appDir, "photos", "[id]", "page.tsx"), EMPTY_PAGE);
       await writeFile(
         path.join(appDir, "feed", "@modal", "(...)photos", "[...slug]", "(admin)", "page.tsx"),
@@ -1009,6 +1078,223 @@ describe("appRouter - route discovery", () => {
     });
   });
 
+  // A `@slot` folder inside a slot belongs to the layout that holds it, not to
+  // the slot's sub-routes. Next.js's parallel-routes-and-interception fixture
+  // has @foo/nested/page.js beside @foo/nested/@a/page.js, which vinext read
+  // as two `/parallel/nested` routes and failed the build on.
+  it("doesn't count a nested slot's page as a sub-route of the slot around it", async () => {
+    await withTempDir("vinext-app-nested-slot-in-slot-", async (tmpDir) => {
+      const appDir = path.join(tmpDir, "app");
+      const nested = path.join(appDir, "parallel", "@foo", "nested");
+      for (const dir of [path.join(nested, "@a"), path.join(appDir, "parallel", "nested")]) {
+        await mkdir(dir, { recursive: true });
+      }
+      await writeFile(path.join(appDir, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "@foo", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "@foo", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "nested", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "@a", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "@a", "default.tsx"), EMPTY_PAGE);
+
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir);
+      expect(routes.map((route) => route.pattern)).toContain("/parallel/nested");
+    });
+  });
+
+  // Next.js renders an intercepting route's layout with all of its slots: its
+  // page in its own slot, every other slot's page at the same path or else its
+  // default, and `children` only when the folder declares it
+  // (vercel/next.js#97184). Ported from
+  // test/e2e/app-dir/interception-dynamic-segment ("should omit undeclared
+  // children and preserve parent state").
+  it("records the slots an intercepting route's layout renders beside its page", async () => {
+    await withTempDir("vinext-app-intercept-layout-slots-", async (tmpDir) => {
+      const appDir = path.join(tmpDir, "app");
+      const marker = path.join(appDir, "@modal", "(.)test-nested");
+      for (const dir of [
+        path.join(marker, "@sidebar", "deeper"),
+        path.join(marker, "@panel", "deeper"),
+        path.join(appDir, "test-nested"),
+        path.join(appDir, "@modal"),
+        path.join(appDir, "with-children", "@modal", "(.)open", "@info"),
+      ]) {
+        await mkdir(dir, { recursive: true });
+      }
+      await writeFile(path.join(appDir, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "@modal", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "test-nested", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(marker, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(marker, "@sidebar", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(marker, "@sidebar", "deeper", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(marker, "@panel", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(marker, "@panel", "deeper", "page.tsx"), EMPTY_PAGE);
+      const open = path.join(appDir, "with-children", "@modal", "(.)open");
+      await writeFile(path.join(appDir, "with-children", "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "with-children", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "with-children", "@modal", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(open, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(open, "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(open, "@info", "default.tsx"), EMPTY_PAGE);
+
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir);
+      const intercepts = routes
+        .find((route) => route.pattern === "/")!
+        .parallelSlots.find((slot) => slot.name === "modal")!.interceptingRoutes;
+      const relative = (file: string) => path.relative(appDir, file);
+      const slotsOf = (pagePath: string) => {
+        const intercept = intercepts.find((ir) => relative(ir.pagePath) === pagePath)!;
+        return {
+          pageSlots: intercept.layoutPageSlots,
+          slots: intercept.layoutSlots?.map((slot) => ({
+            ...slot,
+            modulePath: relative(slot.modulePath),
+            segments: slot.segments.length,
+          })),
+        };
+      };
+
+      // No page, default or route folder declares children: the layout gets
+      // its page in @sidebar and @panel's default, and no children.
+      expect(slotsOf("@modal/(.)test-nested/@sidebar/page.tsx")).toEqual({
+        pageSlots: ["sidebar"],
+        slots: [
+          {
+            isDefault: true,
+            layoutIndex: 0,
+            modulePath: "@modal/(.)test-nested/@panel/default.tsx",
+            name: "panel",
+            segments: 1,
+          },
+        ],
+      });
+      // At /test-nested/deeper, @sidebar renders its own deeper page.
+      expect(slotsOf("@modal/(.)test-nested/@panel/deeper/page.tsx").slots).toEqual([
+        expect.objectContaining({
+          isDefault: false,
+          modulePath: "@modal/(.)test-nested/@sidebar/deeper/page.tsx",
+          name: "sidebar",
+        }),
+      ]);
+
+      const withChildren = routes
+        .find((route) => route.pattern === "/with-children")!
+        .parallelSlots.flatMap((slot) => slot.interceptingRoutes)
+        .find((ir) => relative(ir.pagePath) === "with-children/@modal/(.)open/page.tsx")!;
+      // A page in the layout's own folder goes in children, beside @info.
+      expect(withChildren.layoutPageSlots).toEqual(["children"]);
+      expect(withChildren.layoutSlots?.map((slot) => [slot.name, slot.isDefault])).toEqual([
+        ["info", true],
+      ]);
+    });
+  });
+
+  // Next.js renders a slot's sub-route like any route tree, so a layout in it
+  // gets its own slots beside the slot's page. Ported from
+  // test/e2e/app-dir/parallel-routes-and-interception ("should match parallel
+  // routes"), where @foo/nested/layout renders @a and @b at /parallel/nested.
+  it("records the slots the layouts of a parallel slot's sub-route hold", async () => {
+    await withTempDir("vinext-app-slot-config-layout-slots-", async (tmpDir) => {
+      const appDir = path.join(tmpDir, "app");
+      const nested = path.join(appDir, "parallel", "@foo", "nested");
+      for (const dir of [
+        path.join(nested, "@a"),
+        path.join(nested, "@b"),
+        path.join(appDir, "parallel", "nested"),
+      ]) {
+        await mkdir(dir, { recursive: true });
+      }
+      await writeFile(path.join(appDir, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "nested", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "@foo", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "parallel", "@foo", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "@a", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "@a", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(nested, "@b", "default.tsx"), EMPTY_PAGE);
+
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir);
+      const relative = (file: string) => path.relative(appDir, file);
+      const foo = routes
+        .find((route) => route.pattern === "/parallel/nested")!
+        .parallelSlots.find((slot) => slot.name === "foo")!;
+      expect(foo.configLayoutPaths?.map(relative)).toEqual(["parallel/@foo/nested/layout.tsx"]);
+      // The slot's page goes in the layout's children, beside @a's page at
+      // the same path and @b's default.
+      expect(foo.configLayoutPageSlots).toEqual(["children"]);
+      expect(
+        foo.configLayoutSlots?.map((slot) => ({
+          isDefault: slot.isDefault,
+          layoutIndex: slot.layoutIndex,
+          modulePath: relative(slot.modulePath),
+          name: slot.name,
+        })),
+      ).toEqual([
+        {
+          isDefault: false,
+          layoutIndex: 0,
+          modulePath: "parallel/@foo/nested/@a/page.tsx",
+          name: "a",
+        },
+        {
+          isDefault: true,
+          layoutIndex: 0,
+          modulePath: "parallel/@foo/nested/@b/default.tsx",
+          name: "b",
+        },
+      ]);
+
+      // At /parallel the slot renders its root page, under no nested layout.
+      const fooAtRoot = routes
+        .find((route) => route.pattern === "/parallel")!
+        .parallelSlots.find((slot) => slot.name === "foo")!;
+      expect(fooAtRoot.configLayoutSlots).toEqual([]);
+    });
+  });
+
+  // A folder without a layout renders only its children (Next.js:
+  // create-component-tree.tsx), so its slots shape the URLs that exist but no
+  // layout renders them. Ported from test/e2e/app-dir/parallel-routes-and-interception
+  // ("should load CSS for a default page that exports another page"), where
+  // default-css/@slot sat beside the root layout's own @slot.
+  it("keeps a layout-less folder's slots out of the routes' rendered slots", async () => {
+    await withTempDir("vinext-app-unrendered-slot-", async (tmpDir) => {
+      const appDir = path.join(tmpDir, "app");
+      for (const dir of [
+        path.join(appDir, "@slot"),
+        path.join(appDir, "default-css", "@slot", "more"),
+      ]) {
+        await mkdir(dir, { recursive: true });
+      }
+      await writeFile(path.join(appDir, "layout.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "@slot", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "default-css", "page.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "default-css", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "default-css", "@slot", "default.tsx"), EMPTY_PAGE);
+      await writeFile(path.join(appDir, "default-css", "@slot", "more", "page.tsx"), EMPTY_PAGE);
+
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir);
+      const slotKeys = (pattern: string) =>
+        routes.find((route) => route.pattern === pattern)!.parallelSlots.map((slot) => slot.key);
+      // The slot's sub-page still makes /default-css/more a route.
+      expect(slotKeys("/default-css/more")).toEqual(["slot@@slot"]);
+      expect(slotKeys("/default-css")).toEqual(["slot@@slot"]);
+    });
+  });
+
   it("allows (..) intercepting routes in route groups with one visible parent segment", async () => {
     // Next.js validates the normalized intercepting route: /(group) is root,
     // but /shop/(group) has one visible segment and can climb to /.
@@ -1019,6 +1305,9 @@ describe("appRouter - route discovery", () => {
         recursive: true,
       });
       await writeFile(path.join(appDir, "shop", "(group)", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(path.join(appDir, "shop", "(group)", "@modal", "default.tsx"), EMPTY_PAGE);
       await writeFile(
         path.join(appDir, "shop", "(group)", "@modal", "(..)foo", "page.tsx"),
         EMPTY_PAGE,
@@ -1048,6 +1337,9 @@ describe("appRouter - route discovery", () => {
         recursive: true,
       });
       await writeFile(path.join(appDir, "a", "(group)", "b", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(path.join(appDir, "a", "(group)", "b", "@modal", "default.tsx"), EMPTY_PAGE);
       await writeFile(
         path.join(appDir, "a", "(group)", "b", "@modal", "(..)(..)target", "page.tsx"),
         EMPTY_PAGE,
@@ -1079,6 +1371,12 @@ describe("appRouter - route discovery", () => {
         recursive: true,
       });
       await writeFile(path.join(appDir, "shop", "(featured)", "products", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(
+        path.join(appDir, "shop", "(featured)", "products", "@modal", "default.tsx"),
+        EMPTY_PAGE,
+      );
       await writeFile(
         path.join(appDir, "shop", "(featured)", "products", "@modal", "(..)cart", "page.tsx"),
         EMPTY_PAGE,
@@ -1107,6 +1405,12 @@ describe("appRouter - route discovery", () => {
         recursive: true,
       });
       await writeFile(path.join(appDir, "a", "(g1)", "(g2)", "b", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(
+        path.join(appDir, "a", "(g1)", "(g2)", "b", "@modal", "default.tsx"),
+        EMPTY_PAGE,
+      );
       await writeFile(
         path.join(appDir, "a", "(g1)", "(g2)", "b", "@modal", "(..)(..)target", "page.tsx"),
         EMPTY_PAGE,
@@ -1135,6 +1439,9 @@ describe("appRouter - route discovery", () => {
       });
       await mkdir(path.join(appDir, "feed", "photos", "[id]"), { recursive: true });
       await writeFile(path.join(appDir, "feed", "page.tsx"), EMPTY_PAGE);
+      // Next.js's strict route matching drops a route whose slot renders
+      // nothing at its URL, so the slot declares its default.
+      await writeFile(path.join(appDir, "feed", "@modal", "default.tsx"), EMPTY_PAGE);
       await writeFile(path.join(appDir, "feed", "photos", "[id]", "page.tsx"), EMPTY_PAGE);
       await writeFile(
         path.join(appDir, "feed", "@modal", "(.)photos", "[id]", "page.tsx"),

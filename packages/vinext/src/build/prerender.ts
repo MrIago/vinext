@@ -30,6 +30,15 @@ import {
 } from "../server/prerender-static-params-json.js";
 import { BLOCKED_PAGES } from "vinext/shims/constants";
 import { classifyPagesRoute, classifyAppRoute, getAppRouteRenderEntryPath } from "./report.js";
+import { isAppPageRouteEnsureStaticNavigation } from "./app-page-static-eligibility.js";
+import {
+  createEmptyStaticParamsError,
+  createIncompleteStaticParamsErrorInStaticRoute,
+  createMissingGspErrorInStaticRoute,
+  createNonPrerenderableBodyErrorInStaticRoute,
+  findMissingStaticParamNames,
+} from "../server/app-ensure-static.js";
+import { patternToNextFormat } from "../routing/route-validation.js";
 import {
   concatUint8Arrays,
   decodeRscEmbeddedChunk,
@@ -39,7 +48,7 @@ import {
 import { NoOpCacheHandler, setCacheHandler, getCacheHandler } from "vinext/shims/cache-handler";
 import { _consumeRequestScopedCacheLife } from "vinext/shims/cache-request-state";
 import { runWithHeadersContext, headersContextFromRequest } from "vinext/shims/headers";
-import { createValidFileMatcher, findFileWithExtensions } from "../routing/file-matcher.js";
+import { createValidFileMatcher, findRouteFileWithExts } from "../routing/file-matcher.js";
 import {
   interceptionMarkerPatternParam,
   normalizeStaticPathname,
@@ -51,12 +60,11 @@ import { isUnknownRecord } from "../utils/record.js";
 import { navigationRuntimeRscBootstrapExpression } from "../server/app-ssr-stream.js";
 import { createRscRequestUrl } from "../server/app-rsc-cache-busting.js";
 import {
-  NEXT_CACHE_TAGS_HEADER,
   VINEXT_CACHE_HEADER,
   VINEXT_METADATA_ROUTE_CACHE_HEADER,
-  VINEXT_PRERENDER_CACHE_LIFE_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
+  VINEXT_PRERENDER_PARAM_MATCHING_PATH,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
@@ -82,6 +90,7 @@ import {
   assertNormalizedPagePath,
   getAppRouteOutputPath,
   getOutputPath,
+  getPostponedOutputPath,
   getRscOutputPath,
   PagePathMismatchError,
 } from "../utils/prerender-output-paths.js";
@@ -90,20 +99,27 @@ import type { MetadataFileRoute } from "../server/metadata-routes.js";
 import type { PrerenderableMetadataRoute } from "../server/metadata-route-response.js";
 import {
   createAppPprFallbackShells,
+  formatAppPprShellState,
+  hasAppPprFallbackShellPrelude,
   markAppPprDynamicFallbackShellHtml,
+  parseAppPprShellState,
+  splitAppPprFallbackShellState,
 } from "../server/app-ppr-fallback-shell.js";
 import { enterPrerenderPhase } from "./prerender-phase.js";
+import {
+  collectGeneratedParamNames,
+  isParamMatchingFallbackShellAllowed,
+  validateParamMatchingParams,
+  type ParamMatching,
+} from "../server/app-param-matching.js";
 import { PRERENDER_NOT_FOUND_PATH } from "../server/prerender-not-found.js";
 import { buildAppRouteCacheValue } from "../server/app-route-handler-response.js";
+import {
+  readPrerenderCacheLifeHeader,
+  readPrerenderCacheTagsHeader,
+  resolveRenderedCacheControl,
+} from "../server/prerender-cache-life-header.js";
 export { readPrerenderSecret } from "./server-manifest.js";
-
-const EXPERIMENTAL_PPR_FALLBACK_SHELLS_ENV = "__VINEXT_EXPERIMENTAL_PPR_FALLBACK_SHELLS";
-
-function isExperimentalPprFallbackShellGenerationEnabled(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): boolean {
-  return env[EXPERIMENTAL_PPR_FALLBACK_SHELLS_ENV] === "1";
-}
 
 function getErrorMessageWithStack(err: Error): string {
   // Include the full stack trace for sourcemap-aware error reporting during
@@ -768,7 +784,11 @@ export function validateDiscoveredParams(
 export function routeStaticParamSets(
   route: Pick<AppRoute, "pattern">,
   paramSets: readonly unknown[],
-  options: { partialPrerender?: boolean; staticExport?: boolean } = {},
+  options: {
+    ensureStaticNavigation?: boolean;
+    partialPrerender?: boolean;
+    staticExport?: boolean;
+  } = {},
 ): Record<string, string | string[]>[] {
   const patternParams = getDynamicPatternParams(route.pattern);
   const objects = paramSets.map((value) => {
@@ -783,6 +803,16 @@ export function routeStaticParamSets(
     .filter(({ name }) => objects.some((params) => !(name in params)))
     .map(({ name }) => name);
   if (missingParamNames.length > 0) {
+    // Like an export, an `ensureStatic = "navigation"` page has no fallback
+    // shell to render the params generateStaticParams leaves out.
+    if (options.ensureStaticNavigation && objects.length > 0) {
+      throw new InvalidStaticParamsError(
+        createIncompleteStaticParamsErrorInStaticRoute(
+          patternToNextFormat(route.pattern),
+          missingParamNames,
+        ).message,
+      );
+    }
     if (options.staticExport && objects.length > 0) {
       throw new InvalidStaticParamsError(
         `Page "${route.pattern}" returned incomplete params from "generateStaticParams()". With "output: export", every params object must include all dynamic route parameters. Missing: ${missingParamNames.map((name) => `"${name}"`).join(", ")}. See more info here: https://nextjs.org/docs/messages/generate-static-params`,
@@ -1388,8 +1418,8 @@ export async function prerenderPages({
     assertRenderServersHealthy();
 
     // ── Render 404 page ───────────────────────────────────────────────────
-    const hasCustom404 = findFileWithExtensions(path.join(pagesDir, "404"), fileMatcher);
-    const hasErrorPage = findFileWithExtensions(path.join(pagesDir, "_error"), fileMatcher);
+    const hasCustom404 = findRouteFileWithExts(pagesDir, "404", fileMatcher) !== null;
+    const hasErrorPage = findRouteFileWithExts(pagesDir, "_error", fileMatcher) !== null;
     for (const locale of config.i18n?.locales ?? [undefined]) {
       if (!hasCustom404 && !hasErrorPage) break;
       try {
@@ -1438,6 +1468,11 @@ export async function prerenderPages({
         recordRenderError(e);
       }
     }
+    // Close the workers before the final check, so one that exited on its own
+    // after the last response, before its exit was observed, still fails the
+    // build. A shared server is checked after close by its owner.
+    await renderPool?.close();
+    await ownedProdServerHandle?.close();
     assertRenderServersHealthy();
 
     // ── Write vinext-prerender.json ───────────────────────────────────────────
@@ -1653,6 +1688,24 @@ export async function prerenderApp({
       },
     });
 
+    // Each page route's parameter matching policy, resolved by the server
+    // where its generators run. Like Next.js's build, an invalid or
+    // incoherent policy fails the build before any route renders.
+    // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/index.ts
+    let paramMatchingByPattern: Record<string, ParamMatching | null> = {};
+    if (config.cacheComponents === true) {
+      const res = await fetch(`${baseUrl}${VINEXT_PRERENDER_PARAM_MATCHING_PATH}`, {
+        headers: secretHeaders,
+      });
+      const text = await res.text();
+      if (res.status === 500) throw new Error(parsePrerenderEndpointError(text));
+      if (res.ok && text) {
+        paramMatchingByPattern = JSON.parse(text) as Record<string, ParamMatching | null>;
+      }
+    }
+    const paramMatchingOf = (pattern: string): ParamMatching | undefined =>
+      paramMatchingByPattern[pattern] ?? undefined;
+
     // ── Collect URLs to render ────────────────────────────────────────────────
     type UrlToRender = {
       kind?: "page" | "metadata";
@@ -1664,9 +1717,118 @@ export async function prerenderApp({
       revalidate: number | false;
       isSpeculative: boolean; // 'unknown' route — mark skipped if render fails
       isFallback?: boolean;
+      /**
+       * The page is `ensureStatic = "navigation"`: a render that leaves part
+       * of it for request time fails the build instead of being skipped.
+       */
+      ensureStaticNavigation?: boolean;
+      /**
+       * For a fallback shell, the generated params that agree with the ones it
+       * keeps. Null when the build doesn't enumerate all of them.
+       */
+      generatedParams?: Record<string, unknown>[] | null;
     };
     const urlsToRender: UrlToRender[] = [];
+    // A route's generated params grouped by the values each set of kept param
+    // names takes, so a shell looks its rows up instead of scanning them all.
+    const generatedParamsByKeptValues = new WeakMap<
+      readonly Record<string, unknown>[],
+      Map<string, Map<string, Record<string, unknown>[]>>
+    >();
+    const keptValuesKey = (params: Record<string, unknown>, names: readonly string[]): string =>
+      JSON.stringify(names.map((name) => JSON.stringify(params[name]) ?? ""));
+    const generatedParamsKeeping = (
+      routeParamSets: readonly Record<string, unknown>[],
+      keptParamNames: readonly string[],
+      params: Record<string, unknown>,
+    ): Record<string, unknown>[] => {
+      let byNames = generatedParamsByKeptValues.get(routeParamSets);
+      if (!byNames) {
+        byNames = new Map();
+        generatedParamsByKeptValues.set(routeParamSets, byNames);
+      }
+      const namesKey = JSON.stringify(keptParamNames);
+      let byValues = byNames.get(namesKey);
+      if (!byValues) {
+        byValues = new Map();
+        for (const paramSet of routeParamSets) {
+          const key = keptValuesKey(paramSet, keptParamNames);
+          const rows = byValues.get(key);
+          if (rows) rows.push(paramSet);
+          else byValues.set(key, [paramSet]);
+        }
+        byNames.set(namesKey, byValues);
+      }
+      return [...(byValues.get(keptValuesKey(params, keptParamNames)) ?? [])];
+    };
+    // A Cache Components route also renders the shells a request for a param
+    // it didn't generate resumes. A shell that fails to render is skipped.
+    const queueFallbackShells = (
+      route: (typeof routes)[number],
+      params: Record<string, string | string[]>,
+      revalidate: number | false,
+      queuedRouteUrls: Set<string>,
+      routeParamSets: readonly Record<string, unknown>[] = [],
+    ): void => {
+      if (config.cacheComponents !== true || mode === "export") return;
+      // Like Next.js, an `ensureStatic = "navigation"` page has no fallback
+      // shells: a param it didn't generate is prerendered blocking.
+      if (ensureStaticNavigationPatterns.has(route.pattern)) return;
+      for (const fallbackShell of createAppPprFallbackShells(route, params)) {
+        if (queuedRouteUrls.has(fallbackShell.pathname)) continue;
+        // A not-found or blocking boundary has no fallback shell: Next.js
+        // emits only a matcher for it, and a request renders its own path.
+        if (
+          !isParamMatchingFallbackShellAllowed(
+            paramMatchingOf(route.pattern),
+            fallbackShell.fallbackParamNames,
+            route.rootParamNames ?? [],
+          )
+        ) {
+          continue;
+        }
+        queuedRouteUrls.add(fallbackShell.pathname);
+        const keptParamNames = route.params.filter(
+          (name) => !fallbackShell.fallbackParamNames.includes(name),
+        );
+        urlsToRender.push({
+          urlPath: fallbackShell.pathname,
+          routePattern: route.pattern,
+          prerenderRouteParams: encodePrerenderRouteParams(
+            route.pattern,
+            fallbackShell.params,
+            fallbackShell.fallbackParamNames,
+          ),
+          revalidate,
+          isSpeculative: false,
+          isFallback: true,
+          // Like Next.js's prerender manifest, the shell records the paths
+          // generated under it, so a request decides without asking
+          // generateStaticParams. The build doesn't enumerate a parallel
+          // route's generators, so its requests ask instead.
+          generatedParams:
+            route.parallelSlots.length > 0
+              ? null
+              : generatedParamsKeeping(routeParamSets, keptParamNames, fallbackShell.params),
+        });
+      }
+    };
 
+    // Without complete params, the shells come from the params the route's
+    // layouts generated, so a required root param like `/en/[slug]` is kept,
+    // and each shell records those params as generated.
+    const queueParentFallbackShells = (
+      route: (typeof routes)[number],
+      parentParamSets: readonly Record<string, string | string[]>[],
+      revalidate: number | false,
+    ): void => {
+      const queuedRouteUrls = new Set<string>();
+      for (const parentParams of parentParamSets.length > 0 ? parentParamSets : [{}]) {
+        queueFallbackShells(route, parentParams, revalidate, queuedRouteUrls, parentParamSets);
+      }
+    };
+
+    const ensureStaticNavigationPatterns = new Set<string>();
     for (const route of routes) {
       const renderEntryPath = getAppRouteRenderEntryPath(route);
 
@@ -1697,6 +1859,29 @@ export async function prerenderApp({
       // classifyAppRoute also returns 'ssr'. In that case we must still check
       // generateStaticParams before giving up.
       const isConfiguredDynamic = type === "ssr" && !route.isDynamic;
+
+      let ensureStaticNavigation = false;
+      if (config.cacheComponents === true && mode !== "export" && route.pagePath) {
+        try {
+          ensureStaticNavigation = isAppPageRouteEnsureStaticNavigation(route);
+        } catch (error) {
+          results.push({
+            route: route.pattern,
+            status: "error",
+            error: (error as Error).message,
+            fatal: true,
+          });
+          continue;
+        }
+      }
+      if (ensureStaticNavigation) ensureStaticNavigationPatterns.add(route.pattern);
+      const nextPage = patternToNextFormat(route.pattern);
+      const ensureStaticParamsError = (error: Error): PrerenderRouteResult => ({
+        route: route.pattern,
+        status: "error",
+        error: error.message,
+        fatal: true,
+      });
 
       if (isConfiguredDynamic) {
         if (mode === "export") {
@@ -1729,6 +1914,10 @@ export async function prerenderApp({
 
           // Check: no function at all (Node build where map is populated from bundle exports)
           if (typeof generateStaticParamsFn !== "function") {
+            if (ensureStaticNavigation) {
+              results.push(ensureStaticParamsError(createMissingGspErrorInStaticRoute(nextPage)));
+              continue;
+            }
             if (mode === "export") {
               results.push({
                 route: route.pattern,
@@ -1737,6 +1926,7 @@ export async function prerenderApp({
               });
             } else {
               results.push({ route: route.pattern, status: "skipped", reason: "no-static-params" });
+              queueFallbackShells(route, {}, revalidate, new Set());
             }
             continue;
           }
@@ -1782,6 +1972,7 @@ export async function prerenderApp({
             // against the route before building its URL.
             if (paramSets !== null) {
               paramSets = routeStaticParamSets(route, paramSets, {
+                ensureStaticNavigation,
                 partialPrerender: config.cacheComponents === true,
                 staticExport: mode === "export",
               });
@@ -1797,13 +1988,43 @@ export async function prerenderApp({
               results === null
                 ? null
                 : routeStaticParamSets(route, Array.isArray(results) ? results : [], {
+                    ensureStaticNavigation,
                     partialPrerender: config.cacheComponents === true,
                     staticExport: mode === "export",
                   });
           }
 
+          const paramMatching = paramMatchingOf(route.pattern);
+          if (paramMatching) {
+            const { generatedParamNames, missingParamNames } = collectGeneratedParamNames(
+              route.params,
+              paramSets ?? [],
+            );
+            validateParamMatchingParams(
+              route.pattern,
+              paramMatching,
+              generatedParamNames,
+              missingParamNames,
+              route.params,
+              mode === "export" ? "export" : undefined,
+            );
+          }
+
           // null: route has no generateStaticParams (CF Workers Proxy returned null)
           if (paramSets === null) {
+            if (ensureStaticNavigation) {
+              // Layouts that generated some of the route's params, but not
+              // all of them, left the rest for a fallback shell.
+              const missingParamNames = findMissingStaticParamNames(route.params, parentParamSets);
+              results.push(
+                ensureStaticParamsError(
+                  parentParamSets.length > 0 && missingParamNames.length > 0
+                    ? createIncompleteStaticParamsErrorInStaticRoute(nextPage, missingParamNames)
+                    : createMissingGspErrorInStaticRoute(nextPage),
+                ),
+              );
+              continue;
+            }
             if (mode === "export") {
               results.push({
                 route: route.pattern,
@@ -1812,11 +2033,16 @@ export async function prerenderApp({
               });
             } else {
               results.push({ route: route.pattern, status: "skipped", reason: "no-static-params" });
+              queueParentFallbackShells(route, parentParamSets, revalidate);
             }
             continue;
           }
 
           if (paramSets.length === 0) {
+            if (ensureStaticNavigation) {
+              results.push(ensureStaticParamsError(createEmptyStaticParamsError()));
+              continue;
+            }
             // No concrete artifact is emitted, but the route remains SSG and
             // may be generated on demand at runtime.
             results.push({
@@ -1824,6 +2050,7 @@ export async function prerenderApp({
               status: "skipped",
               reason: "empty-static-params",
             });
+            queueParentFallbackShells(route, parentParamSets, revalidate);
             continue;
           }
 
@@ -1854,33 +2081,10 @@ export async function prerenderApp({
               prerenderRouteParams: encodePrerenderRouteParams(route.pattern, params),
               revalidate,
               isSpeculative: false,
+              ...(ensureStaticNavigation ? { ensureStaticNavigation: true } : {}),
             });
 
-            // These artifacts contain a partial HTML/RSC shell that requires
-            // request-time resume. Keep generation internal-only until vinext
-            // implements that resume lifecycle; serving one as complete HTML
-            // causes hydration to fall into the global error boundary.
-            if (
-              config.cacheComponents === true &&
-              isExperimentalPprFallbackShellGenerationEnabled()
-            ) {
-              for (const fallbackShell of createAppPprFallbackShells(route, params)) {
-                if (queuedRouteUrls.has(fallbackShell.pathname)) continue;
-                queuedRouteUrls.add(fallbackShell.pathname);
-                urlsToRender.push({
-                  urlPath: fallbackShell.pathname,
-                  routePattern: route.pattern,
-                  prerenderRouteParams: encodePrerenderRouteParams(
-                    route.pattern,
-                    fallbackShell.params,
-                    fallbackShell.fallbackParamNames,
-                  ),
-                  revalidate,
-                  isSpeculative: false,
-                  isFallback: true,
-                });
-              }
-            }
+            queueFallbackShells(route, params, revalidate, queuedRouteUrls, paramSets);
           }
         } catch (e) {
           recordRenderError(e);
@@ -1900,7 +2104,7 @@ export async function prerenderApp({
               : {}),
           });
         }
-      } else if (type === "unknown") {
+      } else if (type === "unknown" && !ensureStaticNavigation) {
         // No explicit config, non-dynamic URL — attempt speculative static render
         urlsToRender.push({
           urlPath: route.pattern,
@@ -1910,13 +2114,14 @@ export async function prerenderApp({
           isSpeculative: true,
         });
       } else {
-        // Static or ISR
+        // Static or ISR, or a page that must be static
         urlsToRender.push({
           urlPath: route.pattern,
           routePattern: route.pattern,
           prerenderRouteParams: null,
-          revalidate,
+          revalidate: type === "unknown" ? false : revalidate,
           isSpeculative: false,
+          ...(ensureStaticNavigation ? { ensureStaticNavigation: true } : {}),
         });
       }
     }
@@ -1989,6 +2194,8 @@ export async function prerenderApp({
       revalidate,
       isSpeculative,
       isFallback,
+      generatedParams,
+      ensureStaticNavigation,
     }: UrlToRender): Promise<PrerenderRouteResult> {
       try {
         if (kind === "metadata") {
@@ -2134,7 +2341,15 @@ export async function prerenderApp({
         );
         const htmlCacheControl = htmlRender.cacheControl;
         if (!htmlRender.ok) {
-          if (isSpeculative && !htmlRender.fatal) {
+          if ((isSpeculative && !htmlRender.fatal) || isFallback) {
+            // A fallback shell that fails to render is skipped so requests
+            // render without it, but a thrown render error is still surfaced.
+            if (isFallback && htmlRender.fatal) {
+              console.warn(
+                `[vinext] Warning: fallback shell for ${routePattern} failed to render (${htmlRender.status}). ` +
+                  `Requests for it will render without a fallback shell.`,
+              );
+            }
             return { route: routePattern, status: "skipped", reason: "dynamic" };
           }
           return {
@@ -2152,6 +2367,16 @@ export async function prerenderApp({
         // generated param decides which URLs are admissible, not that the
         // render output is reusable.
         if (htmlCacheControl.includes("no-store")) {
+          // Like Next.js, an `ensureStatic = "navigation"` page that needs
+          // request-time data, even behind Suspense, fails the build.
+          if (ensureStaticNavigation) {
+            return {
+              route: routePattern,
+              status: "error",
+              error: createNonPrerenderableBodyErrorInStaticRoute(urlPath).message,
+              fatal: true,
+            };
+          }
           return { route: routePattern, status: "skipped", reason: "dynamic" };
         }
 
@@ -2162,8 +2387,9 @@ export async function prerenderApp({
             error: "RSC handler returned no prerender HTML",
           };
         }
-        const html = isFallback
-          ? markAppPprDynamicFallbackShellHtml(htmlRender.html)
+        const fallbackShell = isFallback ? splitAppPprFallbackShellState(htmlRender.html) : null;
+        const html = fallbackShell
+          ? markAppPprDynamicFallbackShellHtml(fallbackShell.html)
           : htmlRender.html;
 
         // Reconstruct the RSC payload from the inline bootstrap chunks already
@@ -2177,8 +2403,13 @@ export async function prerenderApp({
         // response that never went through createRscEmbedTransform.
         // A special error's document embeds its boundary's payload, not the
         // page's, so the page's comes from an RSC request, as on a runtime miss.
-        let rscData = htmlRender.isSpecialError ? null : extractRscPayloadFromPrerenderedHtml(html);
-        if (rscData === null) {
+        // A fallback shell is only ever resumed from its document, so it has
+        // no payload artifact.
+        let rscData =
+          htmlRender.isSpecialError || fallbackShell
+            ? null
+            : extractRscPayloadFromPrerenderedHtml(html);
+        if (rscData === null && !fallbackShell) {
           const rscHeaders = new Headers({ Accept: "text/x-component", RSC: "1" });
           if (prerenderRouteParamsHeader !== null) {
             rscHeaders.set(VINEXT_PRERENDER_ROUTE_PARAMS_HEADER, prerenderRouteParamsHeader);
@@ -2226,9 +2457,32 @@ export async function prerenderApp({
           basePath: mode === "export" ? config.basePath : "",
         });
         const rscFullPath = path.join(outDir, rscOutputPath);
-        fs.mkdirSync(path.dirname(rscFullPath), { recursive: true });
-        fs.writeFileSync(rscFullPath, rscData);
-        outputFiles.push(rscOutputPath);
+        if (rscData !== null) {
+          fs.mkdirSync(path.dirname(rscFullPath), { recursive: true });
+          fs.writeFileSync(rscFullPath, rscData);
+          outputFiles.push(rscOutputPath);
+        }
+
+        // A request resumes the shell from this private artifact, seeded as
+        // the shell entry's `postponed` value. An empty shell renders blocking,
+        // and keeps only its generated params. An earlier build's sidecar is
+        // removed first.
+        const postponedFullPath = path.join(outDir, getPostponedOutputPath(urlPath));
+        fs.rmSync(postponedFullPath, { force: true });
+        if (fallbackShell) {
+          const hasPrelude = hasAppPprFallbackShellPrelude(fallbackShell.html);
+          const state = hasPrelude ? parseAppPprShellState(fallbackShell.state ?? undefined) : null;
+          fs.writeFileSync(
+            postponedFullPath,
+            formatAppPprShellState({
+              prelude: state?.prelude ?? false,
+              postponed: state?.postponed ?? null,
+              resumeDataCache: state?.resumeDataCache ?? null,
+              generated: generatedParams === undefined ? [] : generatedParams,
+            }),
+            "utf-8",
+          );
+        }
 
         const renderedCacheControl = resolveRenderedCacheControl(
           htmlRender.requestCacheLife ?? {},
@@ -2272,7 +2526,7 @@ export async function prerenderApp({
         };
       } catch (e) {
         recordRenderError(e);
-        if (isSpeculative) {
+        if (isSpeculative || isFallback) {
           return { route: routePattern, status: "skipped", reason: "dynamic" };
         }
         const err = e as Error & { digest?: string };
@@ -2357,6 +2611,9 @@ export async function prerenderApp({
       // Pages Router 404 path).
       recordRenderError(e);
     }
+    // Close the workers before the final check (see the Pages Router path).
+    await renderPool?.close();
+    await ownedProdServerHandle?.close();
     assertRenderServersHealthy();
 
     // ── Write vinext-prerender.json ───────────────────────────────────────────
@@ -2381,60 +2638,6 @@ export async function prerenderApp({
   }
 }
 
-/** Cache life recovered from a prerendered response; `stale` seeds the ISR entry. */
-type PrerenderCacheLife = { expire?: number; revalidate?: number; stale?: number };
-
-function resolveRenderedCacheControl(
-  requestCacheLife: PrerenderCacheLife,
-  cacheControl: string,
-  fallbackExpireSeconds: number,
-): { expire: number; revalidate?: number } {
-  const sMaxage = parseCacheControlSeconds(cacheControl, "s-maxage");
-  const staleWhileRevalidate = parseCacheControlSeconds(cacheControl, "stale-while-revalidate");
-  const revalidate =
-    requestCacheLife.revalidate ?? (staleWhileRevalidate === undefined ? undefined : sMaxage);
-  return {
-    expire:
-      requestCacheLife.expire ??
-      resolveRenderedExpireSeconds({
-        fallbackExpireSeconds,
-        sMaxage,
-        staleWhileRevalidate,
-      }),
-    ...(revalidate === undefined ? {} : { revalidate }),
-  };
-}
-
-function readPrerenderCacheLifeHeader(headers: Headers): PrerenderCacheLife | null {
-  const value = headers.get(VINEXT_PRERENDER_CACHE_LIFE_HEADER);
-  if (!value) return null;
-
-  try {
-    const parsed = JSON.parse(value) as {
-      expire?: unknown;
-      revalidate?: unknown;
-      stale?: unknown;
-    };
-    const cacheLife: PrerenderCacheLife = {};
-    if (typeof parsed.revalidate === "number" && Number.isFinite(parsed.revalidate)) {
-      cacheLife.revalidate = parsed.revalidate;
-    }
-    if (typeof parsed.expire === "number" && Number.isFinite(parsed.expire)) {
-      cacheLife.expire = parsed.expire;
-    }
-    if (typeof parsed.stale === "number" && Number.isFinite(parsed.stale) && parsed.stale >= 0) {
-      cacheLife.stale = parsed.stale;
-    }
-    return cacheLife.revalidate === undefined &&
-      cacheLife.expire === undefined &&
-      cacheLife.stale === undefined
-      ? null
-      : cacheLife;
-  } catch {
-    return null;
-  }
-}
-
 /** Reads the special-error marker: the page's stored headers, or null. */
 function readPrerenderSpecialErrorHeader(headers: Headers): { location: string | null } | null {
   const value = headers.get(VINEXT_PRERENDER_SPECIAL_ERROR_HEADER);
@@ -2447,40 +2650,6 @@ function readPrerenderSpecialErrorHeader(headers: Headers): { location: string |
   } catch {
     return null;
   }
-}
-
-function readPrerenderCacheTagsHeader(headers: Headers): string[] {
-  const value = headers.get(NEXT_CACHE_TAGS_HEADER);
-  if (!value) return [];
-  return [...new Set(value.split(",").filter(Boolean))];
-}
-
-function resolveRenderedExpireSeconds(options: {
-  fallbackExpireSeconds: number;
-  sMaxage?: number;
-  staleWhileRevalidate?: number;
-}): number {
-  const { fallbackExpireSeconds, sMaxage, staleWhileRevalidate } = options;
-  if (sMaxage === undefined || staleWhileRevalidate === undefined) {
-    return fallbackExpireSeconds;
-  }
-
-  return sMaxage + staleWhileRevalidate;
-}
-
-function parseCacheControlSeconds(cacheControl: string, directive: string): number | undefined {
-  for (const part of cacheControl.split(",")) {
-    const [rawName, rawValue] = part.trim().split("=", 2);
-    if (rawName.trim().toLowerCase() !== directive) continue;
-    if (rawValue === undefined) return undefined;
-
-    const value = Number(rawValue.trim());
-    if (!Number.isFinite(value) || value < 0) return undefined;
-
-    return value;
-  }
-
-  return undefined;
 }
 
 // ─── Build index ──────────────────────────────────────────────────────────────

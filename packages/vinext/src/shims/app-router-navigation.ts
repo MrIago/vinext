@@ -13,6 +13,7 @@
  * App Router navigations.
  */
 
+import { addNavigationTransitionTypes } from "./internal/navigation-transition-types.js";
 import * as React from "react";
 import {
   __basePath,
@@ -50,8 +51,8 @@ import {
 } from "../server/app-history-state.js";
 import {
   createRscRequestHeaders,
+  omitStaticShellRouterStateHeaders,
   createRscRequestUrl,
-  formatRscRequestPath,
   parseRscRequestPath,
   stripRscCacheBustingSearchParam,
   VINEXT_RSC_COMPATIBILITY_ID_HEADER,
@@ -86,11 +87,25 @@ import { isBotUserAgent } from "../utils/html-limited-bots.js";
 import { isExternalUrl } from "../utils/external-url.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import {
+  beginPrefetchSetup,
+  cancelPendingPrefetchSetups,
+  endPrefetchSetup,
+  toAppPrefetchDestination,
+} from "./internal/app-prefetch-setup.js";
+import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+  getStaticShellPrefetchRenderMode,
+  isStaticShellPrefetchRenderMode,
+  VINEXT_STATIC_SHELL_HEADER,
+  VINEXT_VARY_PARAMS_HEADER,
   type AppRscRenderMode,
 } from "../server/app-rsc-render-mode.js";
-import type { AppRouterInstance } from "./internal/app-router-context.js";
+import type {
+  AppRouterInstance,
+  NavigateOptions,
+  PreparedNavigation,
+} from "./internal/app-router-context.js";
 import {
   resolveDirectHybridClientRouteOwner,
   type HybridClientOwner,
@@ -231,7 +246,18 @@ export type CachedRscResponse = {
   redirectTypeHeader?: string;
   renderedPathAndSearch: string | null;
   serverStaleTime?: ServerStaleTime;
+  /**
+   * A static-shell prefetch's payload: `partial` when the page's dynamic holes
+   * were left out, so its stream never ends, `complete` when it's the page,
+   * `runtime` when it's the page rendered for the request.
+   */
+  staticShell?: "partial" | "complete" | "runtime";
   url: string;
+  /**
+   * The route params a static shell's render read, `?` for search params, so
+   * another URL of the route with the same values for them can reuse it.
+   */
+  varyParams?: readonly string[];
 };
 
 export type PrefetchOptions = {
@@ -239,7 +265,7 @@ export type PrefetchOptions = {
   onInvalidate?: () => void;
 };
 
-export type PrefetchCacheKind = "loading-shell" | "navigation" | "route-tree";
+export type PrefetchCacheKind = "loading-shell" | "navigation" | "route-tree" | "static-shell";
 
 export type PrefetchCacheEntry = {
   cacheForNavigation?: boolean;
@@ -265,8 +291,17 @@ export type PrefetchCacheEntry = {
   reuseAfterHistoryRestore?: boolean;
   searchAgnosticShell?: boolean;
   size?: number;
+  /**
+   * For a static-shell prefetch, the stage it asked for: the App Shell, or a
+   * partial prefetch to the prefetch or navigation stage. Unset for the
+   * static shell of a route without Partial Prefetching.
+   */
+  stage?: StaticShellPrefetchStage;
   timestamp: number;
 };
+
+/** The stage a Cache Components shell prefetch reaches, as Next.js's `AppStage`. */
+export type StaticShellPrefetchStage = "shell" | "prefetch" | "navigation";
 
 export function getCurrentInterceptionContext(): string | null {
   if (isServer) {
@@ -367,7 +402,7 @@ export function createAppPrefetchRequestHeaders(options: {
   renderMode?: AppRscRenderMode;
 }): Headers {
   const routerState = getNavigationRuntime()?.functions.getPrefetchRouterState?.() ?? null;
-  return createRscRequestHeaders({
+  const headers = createRscRequestHeaders({
     ...options,
     nextUrl: getCurrentNextUrl(),
     includePrefetchHeader: options.prefetchKind !== "full",
@@ -377,6 +412,10 @@ export function createAppPrefetchRequestHeaders(options: {
       routeId: routerState.routeId,
     },
   });
+  if (isStaticShellPrefetchRenderMode(options.renderMode)) {
+    omitStaticShellRouterStateHeaders(headers);
+  }
+  return headers;
 }
 
 /** Get or create the shared in-memory RSC prefetch cache on window. */
@@ -679,7 +718,10 @@ export function hasFreshLearningOnlyPrefetchCacheEntry(
   const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
   const cache = getPrefetchCache();
   const entry = cache.get(cacheKey);
-  if (entry?.cacheForNavigation !== false) return false;
+  // A static shell is never refetched while fresh, whether or not it turned
+  // out to be the whole page.
+  if (entry === undefined) return false;
+  if (entry.cacheForNavigation !== false && entry.prefetchKind !== "static-shell") return false;
 
   if (entry.pending !== undefined || resolvePrefetchCacheEntryExpiresAt(entry) > Date.now()) {
     touchPrefetchCacheEntry(cache, cacheKey, entry);
@@ -690,6 +732,268 @@ export function hasFreshLearningOnlyPrefetchCacheEntry(
   return false;
 }
 
+// Next.js's segment cache models a prefetched entry along two independent
+// axes (vercel/next.js#99706): the stage its render reached (`AppStage`) and
+// what's still missing at that stage (`Completeness`). Both are ordered.
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/segment-cache/types.ts
+const STATIC_SHELL_STAGE_ORDER: Record<StaticShellPrefetchStage, number> = {
+  shell: 0,
+  prefetch: 1,
+  navigation: 2,
+};
+const COMPLETENESS_NEEDS_RUNTIME = 0;
+const COMPLETENESS_CACHE_COMPLETE = 1;
+const COMPLETENESS_FULLY_COMPLETE = 2;
+
+/**
+ * A static-shell entry's stage and completeness. A shell with no holes is
+ * fully complete and, like Next.js's `writeSegmentDataIntoCache`, recorded at
+ * the navigation stage whatever it asked for. A partial one has everything
+ * cacheable up to its stage. A static shell of a route without Partial
+ * Prefetching is treated as needing runtime data, as Next.js's
+ * `getStaticRequestCompleteness` does. Null while it's in flight.
+ */
+function getStaticShellEntryRank(
+  entry: PrefetchCacheEntry,
+): { completeness: number; stage: number } | null {
+  const shell = entry.snapshot?.staticShell;
+  if (entry.prefetchKind !== "static-shell" || entry.pending !== undefined) return null;
+  if (shell === "complete" || shell === "runtime") {
+    return {
+      completeness: COMPLETENESS_FULLY_COMPLETE,
+      stage: STATIC_SHELL_STAGE_ORDER.navigation,
+    };
+  }
+  if (shell !== "partial") return null;
+  return entry.stage === undefined
+    ? { completeness: COMPLETENESS_NEEDS_RUNTIME, stage: STATIC_SHELL_STAGE_ORDER.shell }
+    : { completeness: COMPLETENESS_CACHE_COMPLETE, stage: STATIC_SHELL_STAGE_ORDER[entry.stage] };
+}
+
+/**
+ * Whether `existing` is strictly better than `candidate`, as Next.js's
+ * `isExistingSegmentEntryPreferred`: the more complete entry wins whatever its
+ * stage; equally complete, the deeper stage wins; tied, the newer one does.
+ */
+function isExistingStaticShellPreferred(
+  existing: { completeness: number; stage: number },
+  candidate: { completeness: number; stage: number },
+): boolean {
+  if (existing.completeness !== candidate.completeness) {
+    return existing.completeness > candidate.completeness;
+  }
+  return existing.stage > candidate.stage;
+}
+
+/**
+ * Whether `entry` has everything `other` has, as Next.js's
+ * `doesEntryCoverEntry`: at least the same stage and completeness.
+ */
+function doesStaticShellRankCover(
+  entry: { completeness: number; stage: number },
+  other: { completeness: number; stage: number },
+): boolean {
+  return entry.stage >= other.stage && entry.completeness >= other.completeness;
+}
+
+/** What a prefetch to `stage` needs from an entry to be served by it. */
+function getWantedStaticShellRank(stage: StaticShellPrefetchStage | undefined): {
+  completeness: number;
+  stage: number;
+} {
+  return {
+    completeness: stage === undefined ? COMPLETENESS_NEEDS_RUNTIME : COMPLETENESS_CACHE_COMPLETE,
+    stage: STATIC_SHELL_STAGE_ORDER[stage ?? "shell"],
+  };
+}
+
+function forEachStaticShellEntryForUrl(
+  rscUrls: readonly string[],
+  interceptionContext: string | null,
+  mountedSlotsHeader: string | null,
+  visit: (cacheKey: string, entry: PrefetchCacheEntry) => void,
+): void {
+  const normalizedTargets = new Set(
+    rscUrls
+      .map((lookupRscUrl) => normalizeRscCacheLookupUrl(lookupRscUrl))
+      .filter((lookupRscUrl): lookupRscUrl is string => lookupRscUrl !== null),
+  );
+  if (normalizedTargets.size === 0) return;
+  for (const [cacheKey, entry] of getPrefetchCache()) {
+    if (entry.prefetchKind !== "static-shell") continue;
+    const source = AppElementsWire.decodeCacheKey(cacheKey);
+    if (source.interceptionContext !== interceptionContext) continue;
+    const normalizedSource = normalizeRscCacheLookupUrl(source.rscUrl);
+    if (normalizedSource === null || !normalizedTargets.has(normalizedSource)) continue;
+    if (!isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader)) continue;
+    visit(cacheKey, entry);
+  }
+}
+
+/**
+ * Whether a fresh static-shell prefetch of the URL already has everything a
+ * prefetch to `stage` would bring, so the prefetch needs no request. Like
+ * Next.js's scheduler, an entry from a deeper stage, or one with no holes,
+ * serves a shallower prefetch.
+ */
+export function hasCoveringStaticShellPrefetch(
+  rscUrl: string,
+  interceptionContext: string | null,
+  mountedSlotsHeader: string | null,
+  stage: StaticShellPrefetchStage | undefined,
+  additionalRscUrls: readonly string[] = [],
+): boolean {
+  const wanted = getWantedStaticShellRank(stage);
+  const now = Date.now();
+  let covered = false;
+  forEachStaticShellEntryForUrl(
+    [rscUrl, ...additionalRscUrls],
+    interceptionContext,
+    mountedSlotsHeader,
+    (_cacheKey, entry) => {
+      if (covered || resolvePrefetchCacheEntryExpiresAt(entry) <= now) return;
+      const rank = getStaticShellEntryRank(entry);
+      if (rank !== null && doesStaticShellRankCover(rank, wanted)) covered = true;
+    },
+  );
+  return covered;
+}
+
+/**
+ * Drop the URL's other static-shell entries a newly settled one covers, as
+ * Next.js's shadow eviction does: they'd never be preferred over it again.
+ */
+function evictStaticShellEntriesCoveredBy(
+  cacheKey: string,
+  entry: PrefetchCacheEntry,
+  interceptionContext: string | null,
+): void {
+  const rank = getStaticShellEntryRank(entry);
+  if (rank === null) return;
+  const cache = getPrefetchCache();
+  forEachStaticShellEntryForUrl(
+    [AppElementsWire.decodeCacheKey(cacheKey).rscUrl],
+    interceptionContext,
+    resolvePrefetchCacheEntryMountedSlotsHeader(entry),
+    (otherKey, other) => {
+      if (otherKey === cacheKey || other === entry) return;
+      const otherRank = getStaticShellEntryRank(other);
+      if (otherRank === null || !doesStaticShellRankCover(rank, otherRank)) return;
+      deletePrefetchCacheEntry(cache, getPrefetchedUrls(), otherKey, other, false);
+    },
+  );
+}
+
+/**
+ * A settled, fresh static shell a navigation to the URL can show while the
+ * page renders. It stays cached for later navigations, as it holds no dynamic
+ * data.
+ */
+export function peekStaticShellPrefetchForNavigation(
+  rscUrl: string,
+  interceptionContext: string | null = null,
+  mountedSlotsHeader: string | null = null,
+  additionalRscUrls: readonly string[] = [],
+): CachedRscResponse | null {
+  const now = Date.now();
+  // Each stage's shell is its own request. Like Next.js's segment cache, the
+  // most complete one wins whatever stage it came from, then the deepest
+  // (vercel/next.js#99706).
+  let best: { rank: { completeness: number; stage: number }; snapshot: CachedRscResponse } | null =
+    null;
+  forEachStaticShellEntryForUrl(
+    [rscUrl, ...additionalRscUrls],
+    interceptionContext,
+    mountedSlotsHeader,
+    (_cacheKey, entry) => {
+      if (entry.snapshot?.staticShell !== "partial") return;
+      if (resolvePrefetchCacheEntryExpiresAt(entry) <= now) return;
+      const rank = getStaticShellEntryRank(entry);
+      if (rank === null) return;
+      if (best === null || !isExistingStaticShellPreferred(best.rank, rank)) {
+        best = { rank, snapshot: entry.snapshot };
+      }
+    },
+  );
+  return (best as { snapshot: CachedRscResponse } | null)?.snapshot ?? null;
+}
+
+/**
+ * Seed a static-shell prefetch of `rscUrl` from a settled, fresh shell
+ * prefetched for another URL, when `resolveSnapshot` returns that shell for
+ * this URL. Like Next.js's segment cache, a shell is reused for any params its
+ * render didn't read (`varyParams`), so the prefetch needs no request. A
+ * complete shell is the whole page, so a navigation consumes it.
+ */
+export function seedStaticShellPrefetchFromVaryingShell(
+  rscUrl: string,
+  interceptionContext: string | null,
+  mountedSlotsHeader: string | null,
+  resolveSnapshot: (source: CachedRscResponse, sourceHref: string) => CachedRscResponse | null,
+  onInvalidate?: () => void,
+  stage?: StaticShellPrefetchStage,
+): boolean {
+  if (interceptionContext !== null) return false;
+  const wanted = getWantedStaticShellRank(stage);
+  const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
+  const cache = getPrefetchCache();
+  const now = Date.now();
+  for (const [sourceCacheKey, source] of cache) {
+    if (
+      source.prefetchKind !== "static-shell" ||
+      (source.snapshot?.staticShell !== "partial" && source.snapshot?.staticShell !== "complete") ||
+      source.snapshot.varyParams === undefined ||
+      source.pending !== undefined
+    ) {
+      continue;
+    }
+    const expiresAt = resolvePrefetchCacheEntryExpiresAt(source);
+    if (expiresAt <= now) continue;
+    // Only a shell from a stage at least as deep stands in for this one.
+    const sourceRank = getStaticShellEntryRank(source);
+    if (sourceRank === null || !doesStaticShellRankCover(sourceRank, wanted)) continue;
+    const sourceKey = AppElementsWire.decodeCacheKey(sourceCacheKey);
+    if (sourceKey.interceptionContext !== null || sourceCacheKey === cacheKey) continue;
+    if (!isPrefetchCacheEntryCompatibleWithMountedSlots(source, mountedSlotsHeader)) continue;
+    const sourceHref = normalizeRscCacheLookupUrl(sourceKey.rscUrl);
+    if (sourceHref === null) continue;
+    const snapshot = resolveSnapshot(source.snapshot, sourceHref);
+    if (snapshot === null) continue;
+
+    const existing = cache.get(cacheKey);
+    // The URL's own pending prefetch it supersedes hands over its subscribers.
+    const supersededCallbacks = existing?.onInvalidateCallbacks;
+    if (existing) {
+      deletePrefetchCacheEntry(cache, getPrefetchedUrls(), cacheKey, existing, false);
+    }
+    const size = snapshot.buffer.byteLength;
+    const entry: PrefetchCacheEntry = {
+      cacheForNavigation: snapshot.staticShell === "complete",
+      cacheKeys: new Set([cacheKey]),
+      expiresAt,
+      mountedSlotsHeader: resolvePrefetchCacheEntryMountedSlotsHeader(source),
+      optimisticRouteShell: source.optimisticRouteShell,
+      outcome: "cache-seeded",
+      prefetchKind: "static-shell",
+      size,
+      snapshot: { ...snapshot, url: rscUrl },
+      ...(source.stage === undefined ? {} : { stage: source.stage }),
+      timestamp: source.timestamp,
+    };
+    for (const callback of supersededCallbacks ?? []) {
+      addPrefetchInvalidationCallback(entry, callback);
+    }
+    addPrefetchInvalidationCallback(entry, onInvalidate);
+    cache.set(cacheKey, entry);
+    adjustPrefetchCacheByteSize(cache, size);
+    getPrefetchedUrls().add(cacheKey);
+    schedulePrefetchInvalidation(cacheKey, entry);
+    evictPrefetchCacheIfNeeded();
+    return true;
+  }
+  return false;
+}
+
 export function hasSearchAgnosticPrefetchShellForRoute(
   rscUrl: string,
   interceptionContext: string | null = null,
@@ -697,6 +1001,7 @@ export function hasSearchAgnosticPrefetchShellForRoute(
 ): boolean {
   const normalizedTargetPathname = normalizeRscCacheLookupPathname(rscUrl);
   if (normalizedTargetPathname === null) return false;
+  const normalizedTarget = normalizeRscCacheLookupUrl(rscUrl);
 
   const cache = getPrefetchCache();
   for (const [cacheKey, entry] of cache) {
@@ -705,6 +1010,9 @@ export function hasSearchAgnosticPrefetchShellForRoute(
     const source = AppElementsWire.decodeCacheKey(cacheKey);
     if (source.interceptionContext !== interceptionContext) continue;
     if (normalizeRscCacheLookupPathname(source.rscUrl) !== normalizedTargetPathname) continue;
+    // The URL's own prefetch: a repeat one (on hover, say) asks for it again,
+    // so it dedupes against it rather than fetching a loading shell.
+    if (normalizeRscCacheLookupUrl(source.rscUrl) === normalizedTarget) continue;
     if (!isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader)) continue;
 
     if (entry.pending !== undefined) return true;
@@ -805,75 +1113,6 @@ function evictPrefetchCacheIfNeeded(): void {
     } else {
       break;
     }
-  }
-}
-
-/**
- * `router.prefetch()` calls whose asynchronous setup is still running. Each one
- * registers a token before its first `await` and re-checks `cancelled` after,
- * so superseded setup cannot register a cache entry or start a request.
- *
- * Cancellation is sticky and scoped to the destination:
- *   - a navigation to the same href (`notifyAppNavigationStart`) will fetch that
- *     route itself, so a late prefetch would duplicate the request. Navigations
- *     elsewhere leave the prefetch alone — nothing else is going to fetch it,
- *     and dropping it would make an explicit prefetch timing-dependent.
- *   - invalidating the whole cache (`invalidatePrefetchCache`, reached via
- *     `router.refresh()`) cancels every pending setup, which would otherwise
- *     repopulate one route from the pre-refresh generation.
- *
- * Sticky matters: a navigation to `/a` followed by one to `/b` must leave a
- * pending `/a` prefetch cancelled, which comparing against a "current
- * destination" value would not.
- *
- * `linkPrefetchNavigationEpoch` in link.tsx still uses a global counter for the
- * navigation case; unifying the two is tracked separately.
- */
-type PendingPrefetchSetup = { readonly destination: string; cancelled: boolean };
-const pendingPrefetchSetups = new Set<PendingPrefetchSetup>();
-
-function beginPrefetchSetup(destination: string): PendingPrefetchSetup {
-  const setup: PendingPrefetchSetup = { destination, cancelled: false };
-  pendingPrefetchSetups.add(setup);
-  return setup;
-}
-
-/** Passing `null` cancels every pending setup regardless of destination. */
-function cancelPendingPrefetchSetups(destination: string | null): void {
-  for (const setup of pendingPrefetchSetups) {
-    if (destination === null || setup.destination === destination) {
-      setup.cancelled = true;
-    }
-  }
-}
-
-/**
- * Normalize a navigation or prefetch target to the browser href both sides
- * compare on. Returns null when the target is not same-origin — no same-origin
- * prefetch can be a duplicate of it — and on the server, where
- * `navigateClientSide` can still be reached but there is nothing to cancel.
- */
-function toAppPrefetchDestination(href: string): string | null {
-  if (isServer) return null;
-  let localHref = href;
-  if (isExternalUrl(href)) {
-    const localPath = toSameOriginAppPath(href, __basePath);
-    if (localPath == null) return null;
-    localHref = localPath;
-  }
-  const browserHref = toCanonicalBrowserNavigationHref(
-    localHref,
-    window.location.href,
-    __basePath,
-    __trailingSlash,
-  );
-  try {
-    // A pathname that starts with "//" must not come back as a
-    // protocol-relative reference: the prefetch path resolves this value
-    // against the current URL again and would read its first segment as a host.
-    return formatRscRequestPath(new URL(browserHref, window.location.href));
-  } catch {
-    return browserHref.split("#", 1)[0];
   }
 }
 
@@ -1324,6 +1563,8 @@ export function createCachedRscResponseSnapshot(
     : parsedServerStaleTime;
   const redirectHeader = response.headers.get(VINEXT_RSC_REDIRECT_HEADER);
   const redirectTypeHeader = response.headers.get(VINEXT_RSC_REDIRECT_TYPE_HEADER);
+  const staticShell = response.headers.get(VINEXT_STATIC_SHELL_HEADER);
+  const varyParams = parseVaryParamsHeader(response.headers.get(VINEXT_VARY_PARAMS_HEADER));
   return {
     compatibilityIdHeader: response.headers.get(VINEXT_RSC_COMPATIBILITY_ID_HEADER),
     buffer: extracted.buffer,
@@ -1339,8 +1580,24 @@ export function createCachedRscResponseSnapshot(
       response.headers.get(VINEXT_RENDERED_PATH_AND_SEARCH_HEADER),
     ),
     ...(serverStaleTime === undefined ? {} : { serverStaleTime }),
+    ...(staticShell === "partial" || staticShell === "complete" || staticShell === "runtime"
+      ? { staticShell }
+      : {}),
     url: responseUrl ?? response.url,
+    ...(varyParams === undefined ? {} : { varyParams }),
   };
+}
+
+function parseVaryParamsHeader(value: string | null): readonly string[] | undefined {
+  if (value === null) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) && parsed.every((name) => typeof name === "string")
+      ? parsed
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -1431,7 +1688,18 @@ export function restoreRscResponse(cached: CachedRscResponse, copy = true): Resp
     );
   }
 
-  const response = new Response(copy ? cached.buffer.slice(0) : cached.buffer, {
+  const buffer = copy ? cached.buffer.slice(0) : cached.buffer;
+  // Like Next.js's `createUnclosingPrefetchStream`, a partial static shell's
+  // stream stays open, so its holes suspend rather than fail as unfinished.
+  const body =
+    cached.staticShell === "partial"
+      ? new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(buffer));
+          },
+        })
+      : buffer;
+  const response = new Response(body, {
     status: 200,
     headers,
   });
@@ -1561,6 +1829,7 @@ export function prefetchRscResponse(
     prefetchKind?: PrefetchCacheKind;
     prepareSnapshot?: (snapshot: CachedRscResponse) => Promise<AppElements>;
     searchAgnosticShell?: boolean;
+    stage?: StaticShellPrefetchStage;
   } = {},
 ): void {
   const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
@@ -1583,6 +1852,7 @@ export function prefetchRscResponse(
       behavior.prefetchKind ??
       (behavior.optimisticRouteShell === true ? "loading-shell" : "navigation"),
     searchAgnosticShell: behavior.searchAgnosticShell === true,
+    ...(behavior.stage === undefined ? {} : { stage: behavior.stage }),
     timestamp: now,
   };
   if (behavior.dynamicStaleTime === "learning-only" && behavior.searchAgnosticShell !== true) {
@@ -1599,6 +1869,21 @@ export function prefetchRscResponse(
       if (isFlightPrefetchResponse(response)) {
         const snapshot = await snapshotRscResponse(response);
         if (cache.get(cacheKey) !== entry) return;
+        let settledDynamicStaleTime = behavior.dynamicStaleTime;
+        if (entry.prefetchKind === "static-shell") {
+          if (snapshot.staticShell === undefined) {
+            // The server answered with the route's loading shell instead.
+            entry.prefetchKind = "loading-shell";
+          } else if (snapshot.staticShell === "complete") {
+            // The shell is the whole page, so a navigation needs nothing else.
+            entry.cacheForNavigation = true;
+          } else if (snapshot.staticShell === "runtime") {
+            // A runtime prefetch holds request data, so it's kept like a
+            // navigation's own payload.
+            entry.cacheForNavigation = true;
+            settledDynamicStaleTime = "verbatim";
+          }
+        }
         const previousSize = getPrefetchCacheEntrySize(entry);
         entry.snapshot = snapshot;
         entry.size = snapshot.buffer.byteLength;
@@ -1612,7 +1897,7 @@ export function prefetchRscResponse(
           behavior.searchAgnosticShell === true
             ? "ignore"
             : (entry.dynamicStaleTime ??
-              behavior.dynamicStaleTime ??
+              settledDynamicStaleTime ??
               (behavior.optimisticRouteShell === true ? "ignore" : "verbatim"));
         if (
           dynamicStaleTime === "learning-only" &&
@@ -1667,6 +1952,7 @@ export function prefetchRscResponse(
       if (entry.snapshot) {
         entry.outcome = "cache-seeded";
         schedulePrefetchInvalidation(cacheKey, entry);
+        evictStaticShellEntriesCoveredBy(cacheKey, entry, interceptionContext);
       }
     });
 
@@ -2099,17 +2385,6 @@ export function applyAppRouterScrollFallback(intent: AppRouterScrollIntent): voi
     return;
   }
 
-  // Next's legacy App Router scroll handler can fail to scroll when the
-  // target route's first DOM child is a React-hoisted stylesheet in <head>.
-  // The committed AppRouterScrollTarget detects that case for this navigation
-  // and marks the intent, so we must not mask the observable old-handler
-  // behavior by synthesizing a document-top scroll. The flag is per-intent: a
-  // hoisted stylesheet merely present in <head> for an unrelated navigation
-  // does not suppress this fallback.
-  if (intent.targetHoistedInHead) {
-    return;
-  }
-
   disableSmoothScrollDuringRouteTransition(() => {
     document.documentElement.scrollTop = 0;
   });
@@ -2226,7 +2501,11 @@ export async function navigateClientSide(
   scroll: boolean,
   programmaticTransition = false,
   visibleCommitMode: NavigationRuntimeVisibleCommitMode = "transition",
+  callerTransitionTypes?: readonly string[],
 ): Promise<void> {
+  // Like Next.js, read the caller's array once, at call time: the commit
+  // transitions that re-tag this navigation run after the fetch.
+  const transitionTypes = callerTransitionTypes ? [...callerTransitionTypes] : undefined;
   notifyAppNavigationStart(href);
 
   // Normalize same-origin absolute URLs to local paths for SPA navigation
@@ -2365,6 +2644,7 @@ export async function navigateClientSide(
         scrollIntent,
         visibleCommitMode,
         earlyIntent.bypassNavigationCache,
+        transitionTypes,
       );
     } else {
       if (mode === "replace") {
@@ -2462,7 +2742,7 @@ function pingVisibleLinksOnceNavigationsSettle(): void {
  */
 const _appRouter: AppRouterInstance = {
   bfcacheId: INITIAL_BFCACHE_ID,
-  push(href: string, options?: { scroll?: boolean }): void {
+  push(href: string, options?: NavigateOptions): void {
     assertSafeNavigationUrl(href);
     if (isServer) return;
     // An imperative navigation supersedes any <Link>-owned pending state.
@@ -2472,7 +2752,16 @@ const _appRouter: AppRouterInstance = {
     const releaseNavigation = trackScheduledAppRouterNavigation();
     try {
       React.startTransition(() => {
-        void navigateClientSide(href, "push", options?.scroll !== false, true);
+        // Next.js adds the types inside the navigation's transition.
+        addNavigationTransitionTypes(options?.transitionTypes);
+        void navigateClientSide(
+          href,
+          "push",
+          options?.scroll !== false,
+          true,
+          undefined,
+          options?.transitionTypes,
+        );
       });
     } catch (error) {
       releaseNavigation();
@@ -2480,14 +2769,22 @@ const _appRouter: AppRouterInstance = {
     }
     releaseScheduledAppRouterNavigationAfterCurrentTask(releaseNavigation);
   },
-  replace(href: string, options?: { scroll?: boolean }): void {
+  replace(href: string, options?: NavigateOptions): void {
     assertSafeNavigationUrl(href);
     if (isServer) return;
     notifyAppNavigationStart(href);
     const releaseNavigation = trackScheduledAppRouterNavigation();
     try {
       React.startTransition(() => {
-        void navigateClientSide(href, "replace", options?.scroll !== false, true);
+        addNavigationTransitionTypes(options?.transitionTypes);
+        void navigateClientSide(
+          href,
+          "replace",
+          options?.scroll !== false,
+          true,
+          undefined,
+          options?.transitionTypes,
+        );
       });
     } catch (error) {
       releaseNavigation();
@@ -2626,21 +2923,50 @@ const _appRouter: AppRouterInstance = {
       const rewrittenPrefetchHref = HAS_CLIENT_REWRITES
         ? resolveLoadedHybridClientRewriteHref(fullHref, __basePath)
         : null;
-      const kind = options?.kind === "full" ? "full" : "auto";
       // Dynamic import keeps the policy module and its route-trie
       // dependencies off the startup path of every next/navigation consumer.
       const [
-        { resolveAutoAppRoutePrefetch, resolveFullAppRoutePrefetch },
+        {
+          hasAppRouteInstantConfig,
+          resolveAutoAppRoutePrefetch,
+          resolveFullAppRoutePrefetch,
+          resolvePartialAppRoutePrefetch,
+        },
         { resolveAppPrefetchRscRequest },
+        { createVaryingStaticShellResolver },
       ] = await Promise.all([
         import("./internal/app-route-prefetch-policy.js"),
         import("./internal/app-prefetch-rsc-request.js"),
+        import("./internal/app-static-shell-vary-params.js"),
       ]);
       if (setup.cancelled) return;
+      // Like Next.js, a route with an `unstable_instant` config ignores a full
+      // prefetch: it's prefetched as an automatic one.
+      // "prefetch" is an alias for "full", and "navigation" (prefetch through
+      // `navigation()` boundaries) is the same as "full" without Partial
+      // Prefetching. "shell" is an alias for "auto".
+      const requestsFull =
+        options?.kind === "full" || options?.kind === "prefetch" || options?.kind === "navigation";
+      // A route that opts into Partial Prefetching is never prefetched in
+      // full: it's prefetched like the shell, up to the stage asked for.
+      const partialPolicy = requestsFull
+        ? resolvePartialAppRoutePrefetch(
+            rewrittenPrefetchHref ?? fullHref,
+            interceptionContext,
+            options?.kind === "navigation" ? "navigation" : "prefetch",
+          )
+        : null;
+      const kind =
+        partialPolicy === null &&
+        requestsFull &&
+        !hasAppRouteInstantConfig(rewrittenPrefetchHref ?? fullHref, interceptionContext)
+          ? "full"
+          : "auto";
       const policy =
-        kind === "full"
+        partialPolicy ??
+        (kind === "full"
           ? resolveFullAppRoutePrefetch()
-          : resolveAutoAppRoutePrefetch(rewrittenPrefetchHref ?? fullHref, interceptionContext);
+          : resolveAutoAppRoutePrefetch(rewrittenPrefetchHref ?? fullHref, interceptionContext));
       const reusable = policy.shouldPrefetch && policy.cacheForNavigation;
       const requiresRouteTreePrefetch = policy.requiresRouteTreePrefetch === true;
       // The call-time header snapshot defaults to AUTO/learning semantics.
@@ -2659,6 +2985,7 @@ const _appRouter: AppRouterInstance = {
       if (!reusable && kind === "auto") {
         headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
         headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "1");
+        if (policy.staticShell === true) omitStaticShellRouterStateHeaders(headers);
         // Only the Cache Components dynamic shell renders the page, with empty
         // search params. Without them, Next.js's automatic prefetch never
         // renders a page that may read searchParams
@@ -2666,11 +2993,13 @@ const _appRouter: AppRouterInstance = {
         // dynamically, so the href fetches the loading shell.
         headers.set(
           VINEXT_RSC_RENDER_MODE_HEADER,
-          hasSearchParams &&
-            String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
-            policy.rendersDynamically !== true
-            ? APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL
-            : APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+          policy.staticShell === true
+            ? getStaticShellPrefetchRenderMode(policy.prefetchStage)
+            : hasSearchParams &&
+                String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
+                policy.rendersDynamically !== true
+              ? APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL
+              : APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
         );
       }
       const { additionalRscUrls, rscUrl } = await resolveAppPrefetchRscRequest({
@@ -2746,6 +3075,39 @@ const _appRouter: AppRouterInstance = {
       ) {
         return;
       }
+      // A fresh shell of this URL from a stage at least as deep serves the
+      // prefetch, as Next.js's segment cache serves a shallower one.
+      if (
+        !reusable &&
+        policy.staticShell === true &&
+        hasCoveringStaticShellPrefetch(
+          rscUrl,
+          interceptionContext,
+          mountedSlotsHeader,
+          policy.prefetchStage,
+          additionalRscUrls,
+        )
+      ) {
+        return;
+      }
+      // Another URL's shell serves this one when they agree on the params it
+      // read. A client rewrite's target isn't the URL the shell keys on.
+      if (
+        !reusable &&
+        kind === "auto" &&
+        policy.staticShell === true &&
+        rewrittenPrefetchHref === null &&
+        seedStaticShellPrefetchFromVaryingShell(
+          rscUrl,
+          interceptionContext,
+          mountedSlotsHeader,
+          createVaryingStaticShellResolver(fullHref),
+          options?.onInvalidate,
+          policy.prefetchStage,
+        )
+      ) {
+        return;
+      }
       prefetched.add(cacheKey);
       const fetchFullRscPayload = () =>
         scheduleAppPrefetchFetch(
@@ -2798,17 +3160,66 @@ const _appRouter: AppRouterInstance = {
               optimisticRouteShell: false,
               prepareSnapshot: prepareNavigationPrefetchSnapshot,
             }
-          : { ...sharedBehavior, cacheForNavigation: false, optimisticRouteShell: true },
+          : {
+              ...sharedBehavior,
+              cacheForNavigation: false,
+              optimisticRouteShell: true,
+              prefetchKind: policy.staticShell === true ? "static-shell" : "navigation",
+              prepareSnapshot:
+                policy.staticShell === true ? prepareNavigationPrefetchSnapshot : undefined,
+              ...(policy.prefetchStage === undefined ? {} : { stage: policy.prefetchStage }),
+            },
       );
     })()
       .catch((error: unknown) => {
         console.error("[vinext] RSC prefetch setup error:", error);
       })
       .finally(() => {
-        pendingPrefetchSetups.delete(setup);
+        endPrefetchSetup(setup);
       });
   },
 };
+
+if (process.env.__NEXT_PREPARE_NAVIGATION) {
+  /**
+   * `router.experimental_prepare(href)` (vercel/next.js#101050): send the
+   * navigation's full dynamic request now, without touching the URL, history
+   * or rendered tree, and commit it later with `push`/`replace`, as on
+   * pointerdown then click. The URL is resolved now, so a relative href
+   * commits against the page it was prepared from. The commit is a regular
+   * navigation that reuses the prepared payload, still in flight or not;
+   * a refresh or Server Action clears it with the rest of the navigation
+   * cache, as Next.js invalidates its bfcache.
+   *
+   * Difference from Next.js: the prepared payload follows a full prefetch's
+   * lifetime here, so a commit long after preparing fetches fresh data
+   * instead of showing the old payload.
+   */
+  _appRouter.experimental_prepare = (href: string): PreparedNavigation => {
+    assertSafeNavigationUrl(href);
+    const preparedHref = isServer ? href : new URL(href, window.location.href).href;
+    if (!isServer) _appRouter.prefetch(preparedHref, { kind: "full" });
+    let didCommit = false;
+    const commit = (kind: "push" | "replace", options?: NavigateOptions): void => {
+      if (didCommit) {
+        if (process.env.NODE_ENV !== "production") {
+          console.error(
+            `The prepared navigation to "${href}" was already committed. Calling ` +
+              "`push` or `replace` again has no effect. To navigate again, call " +
+              "`router.experimental_prepare()` again, or use `router.push()`.",
+          );
+        }
+        return;
+      }
+      didCommit = true;
+      _appRouter[kind](preparedHref, options);
+    };
+    return {
+      push: (options) => commit("push", options),
+      replace: (options) => commit("replace", options),
+    };
+  };
+}
 
 if (process.env.__NEXT_GESTURE_TRANSITION) {
   _appRouter.experimental_gesturePush = (href: string, options?: { scroll?: boolean }): void => {

@@ -142,6 +142,7 @@ const appPrerenderStaticParamsPath = resolveEntryPath(
   "../server/app-prerender-static-params.js",
   import.meta.url,
 );
+const appParamMatchingPath = resolveEntryPath("../server/app-param-matching.js", import.meta.url);
 const seedCachePath = resolveEntryPath("../server/seed-cache.js", import.meta.url);
 const pregeneratedConcretePathsPath = resolveEntryPath(
   "../server/pregenerated-concrete-paths.js",
@@ -579,6 +580,11 @@ export const __imageAllowedWidths = ${JSON.stringify([
   ])};
 export const __imageConfig = ${JSON.stringify({
     qualities: config?.imageConfig?.qualities,
+    formats: config?.imageConfig?.formats,
+    remotePatterns: config?.imageConfig?.remotePatterns,
+    domains: config?.imageConfig?.domains,
+    maximumRedirects: config?.imageConfig?.maximumRedirects,
+    maximumDiskCacheSize: config?.imageConfig?.maximumDiskCacheSize,
     localPatterns: config?.imageConfig?.localPatterns,
     dangerouslyAllowSVG: config?.imageConfig?.dangerouslyAllowSVG,
     dangerouslyAllowLocalIP: config?.imageConfig?.dangerouslyAllowLocalIP,
@@ -676,6 +682,8 @@ const __requestHandler = createAppRscRequestHandler({
       interceptionRendersWholeInterceptingRoute: intercept.rendersWholeInterceptingRoute,
       interceptionRendersTargetLayouts: intercept.rendersTargetLayouts,
       interceptionRawRendersTargetLayouts: intercept.rawRendersTargetLayouts,
+      interceptingPageSegments: intercept.sourcePageSegments ?? null,
+      interceptingPageParams: { ...intercept.sourceMatchedParams, ...intercept.matchedParams },
       route,
       params: pickParams(route, intercept.sourceMatchedParams),
     };
@@ -713,9 +721,9 @@ const __requestHandler = createAppRscRequestHandler({
       ? `matchPagesRoute(pathname, request) {
     return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request);
   },
-  async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url }) {
+  async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(
-      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url },
+      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url },
       {
         async loadPagesEntry() {
           if (!dispatchPagesResponseStage) {
@@ -724,9 +732,10 @@ const __requestHandler = createAppRscRequestHandler({
           return {
             ...__pagesRequestEntry,
             handleApiRoute(stageRequest) { return dispatchPagesResponseStage(stageRequest, "api"); },
-            renderPage(stageRequest, pagesUrl) {
-              const route = __pagesRequestEntry.matchPageRoute?.(pagesUrl, stageRequest)?.route;
-              return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesRequestEntry.hasRequestAwareDocument, route?.runsInitialProps === true);
+            renderPage(stageRequest, pagesUrl, _query, _ctx, _middlewareHeaders, renderOptions) {
+              const excluded = renderOptions?.noFallbackRoutes?.length ? new Set(renderOptions.noFallbackRoutes) : undefined;
+              const route = __pagesRequestEntry.matchPageRoute?.(pagesUrl, stageRequest, excluded)?.route;
+              return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesRequestEntry.hasRequestAwareDocument, route?.runsInitialProps === true, renderOptions?.reportNoFallback ? { routes: renderOptions.noFallbackRoutes ?? [] } : undefined);
             },
           };
         },
@@ -820,6 +829,11 @@ export function generateRscEntry(
   ];
   const imageConfig = {
     qualities: config?.imageConfig?.qualities,
+    formats: config?.imageConfig?.formats,
+    remotePatterns: config?.imageConfig?.remotePatterns,
+    domains: config?.imageConfig?.domains,
+    maximumRedirects: config?.imageConfig?.maximumRedirects,
+    maximumDiskCacheSize: config?.imageConfig?.maximumDiskCacheSize,
     localPatterns: config?.imageConfig?.localPatterns,
     dangerouslyAllowSVG: config?.imageConfig?.dangerouslyAllowSVG,
     dangerouslyAllowLocalIP: config?.imageConfig?.dangerouslyAllowLocalIP,
@@ -1040,7 +1054,7 @@ ${
   cacheComponents
     ? `import {
   appPagePprRuntime as __appPagePprRuntime,
-  createAppPprFallbackShells as __createAppPprFallbackShells,
+  createAppPprRequestFallbackShells as __createAppPprRequestFallbackShells,
 } from ${JSON.stringify(appPagePprRuntimePath)};`
     : ""
 }
@@ -1071,10 +1085,14 @@ import {
   appIsrRscKey as __isrRscKey,
   appIsrRouteKey as __isrRouteKey,
   isrGet as __isrGet,
+  isrGetFallbackShell as __isrGetFallbackShell,
   isrSet as __isrSet,
+  isrSetFallbackShell as __isrSetFallbackShell,
   isrSetPrerenderedAppPage as __isrSetPrerenderedAppPage,
+  isrSetPrerenderedFallbackShell as __isrSetPrerenderedFallbackShell,
   isOnDemandRevalidateRequest as __isOnDemandRevalidateRequest,
   triggerBackgroundRegeneration as __triggerBackgroundRegeneration,
+  triggerFallbackShellRegeneration as __triggerFallbackShellRegeneration,
 } from ${JSON.stringify(isrCachePath)};
 // Import server-only state module to register ALS-backed accessors.
 import "vinext/navigation-state";
@@ -1142,6 +1160,7 @@ import { clearAppRequestContext as __clearRequestContext, setAppNavigationContex
 __configureMemoryCacheHandler({ cacheMaxMemorySize: ${JSON.stringify(cacheMaxMemorySize)} });
 import { createAppPrerenderStaticParamsResolver as __createAppPrerenderStaticParamsResolver } from ${JSON.stringify(appPrerenderStaticParamsPath)};
 import { ensureAppRouteModulesLoaded as __ensureRouteLoaded } from ${JSON.stringify(appRouteModuleLoaderPath)};
+import { resolveAppParamMatchingPolicies as __resolveAppParamMatchingPolicies } from ${JSON.stringify(appParamMatchingPath)};
 import {
   getRenderedConcreteUrlPathsForRoute as __getRenderedConcreteUrlPathsForRoute,
   initPregeneratedPathsFromGlobals as __initPregeneratedPathsFromGlobals,
@@ -1518,6 +1537,9 @@ export async function seedMemoryCacheFromPrerender(serverDir) {
     writeAppPageEntry(key, data, metadata) {
       return __isrSetPrerenderedAppPage(key, data, metadata);
     },
+    writeAppPageFallbackShellEntry(key, data, metadata) {
+      return __isrSetPrerenderedFallbackShell(key, data, metadata);
+    },
     writeAppRouteEntry(key, data, policy) {
       return __isrSet(key, data, policy);
     },
@@ -1593,7 +1615,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   ${
     cacheComponents
       ? `createPprFallbackShells(route, params) {
-    return __createAppPprFallbackShells(route, params);
+    return __createAppPprRequestFallbackShells(route, params);
   },`
       : ""
   }
@@ -1603,7 +1625,11 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   isDev: process.env.NODE_ENV !== "production",
   draftModeSecret: __draftModeSecret,
   devForwardedMiddlewareContextKey: ${JSON.stringify(config?.devForwardedMiddlewareContextKey ?? null)},
-  async dispatchMatchedPage({
+  async dispatchMatchedPage(__pageArgs) {
+    const __fontOwners = await __getFontOwners(__pageArgs.route);
+    // Rebuilt for a fallback shell, so its callbacks render the shell's request.
+    function __createAppPageDispatchOptions(__dispatchArgs) {
+    const {
     bypassInterceptionContextCache,
     cachePathname,
     cleanPathname,
@@ -1634,14 +1660,13 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
     searchParams,
     renderMode,
     renderWholeDocument,
-  }) {
+    } = __dispatchArgs;
     const PageComponent = route.page?.default;
     const __segmentConfigBranches = __resolveRouteSegmentConfigBranches(route);
     const __segmentConfig = __resolveRouteSegmentConfig(route, __segmentConfigBranches);
     const __staticGeneration = __resolveRouteStaticGeneration(route, __segmentConfigBranches);
     const __generateStaticParams = __resolveRouteGenerateStaticParams(route);
-    const __fontOwners = await __getFontOwners(route);
-    return __dispatchAppPage({
+    return {
       basePath: __basePath,
       bypassInterceptionContextCache,
       ensureRouteLoaded: __ensureRouteLoaded,
@@ -1667,6 +1692,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           onHeadPrepared: buildOptions?.onHeadPrepared,
         }, displayPathname, scriptNonce);
       },
+      cachePathname,
       cleanPathname,
       displayPathname,
       clearRequestContext() {
@@ -1713,6 +1739,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       isRscRequest,
       isrDebug: __isrDebug,
       isrGet: __isrGet,
+      isrGetFallbackShell: __isrGetFallbackShell,
+      isrSetFallbackShell: __isrSetFallbackShell,
       isrFallbackShellHtmlKey: __isrFallbackShellHtmlKey,
       isrHtmlKey(pathname) {
         return __isrHtmlKey(pathname === cleanPathname ? cachePathname : pathname);
@@ -1804,12 +1832,20 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       scheduleBackgroundRegeneration(key, renderFn, errorContext) {
         __triggerBackgroundRegeneration(key, renderFn, errorContext);
       },
+      scheduleFallbackShellRegeneration(key, renderFn, errorContext) {
+        __triggerFallbackShellRegeneration(key, renderFn, errorContext);
+      },
       scriptNonce,
       searchParams,
       setNavigationContext,
       renderMode,
       renderWholeDocument,
-    });
+      withRequest(requestArgs) {
+        return __createAppPageDispatchOptions({ ...__dispatchArgs, ...requestArgs });
+      },
+    };
+    }
+    return __dispatchAppPage(__createAppPageDispatchOptions(__pageArgs));
   },
   async dispatchMatchedRouteHandler({
     bypassInterceptionContextCache,
@@ -2134,6 +2170,9 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           interceptUnauthorizedTreePositions: intercept.interceptUnauthorizedTreePositions,
           interceptErrors: intercept.interceptErrors,
           interceptErrorTreePositions: intercept.interceptErrorTreePositions,
+          interceptLayoutPageSlots: intercept.interceptLayoutPageSlots,
+          interceptLayoutSlots: intercept.interceptLayoutSlots,
+          interceptLayoutSlotModules: intercept.interceptLayoutSlotModules,
           interceptNotFounds: intercept.interceptNotFounds,
           interceptNotFoundTreePositions: intercept.interceptNotFoundTreePositions,
           interceptSlotId: intercept.slotId,
@@ -2224,6 +2263,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       interceptionRendersWholeInterceptingRoute: intercept.rendersWholeInterceptingRoute,
       interceptionRendersTargetLayouts: intercept.rendersTargetLayouts,
       interceptionRawRendersTargetLayouts: intercept.rawRendersTargetLayouts,
+      interceptingPageSegments: intercept.sourcePageSegments ?? null,
+      interceptingPageParams: { ...intercept.sourceMatchedParams, ...intercept.matchedParams },
       route,
       params: pickParams(route, intercept.sourceMatchedParams),
     };
@@ -2263,9 +2304,9 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       ? `async matchPagesRoute(pathname, request) {
     return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request);
   },
-  async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url }) {
+  async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(
-      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url },
+      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url },
       {
         async loadPagesEntry() {
           const __pagesEntry = await __ensureHybridPagesApplication();
@@ -2283,9 +2324,10 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
               : {}),
             ...(typeof __pagesEntry.renderPage === "function"
               ? {
-                  renderPage(stageRequest, pagesUrl) {
-                    const route = __pagesEntry.matchPageRoute?.(pagesUrl, stageRequest)?.route;
-                    return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesEntry.hasRequestAwareDocument, route?.runsInitialProps === true);
+                  renderPage(stageRequest, pagesUrl, _query, _ctx, _middlewareHeaders, renderOptions) {
+                    const excluded = renderOptions?.noFallbackRoutes?.length ? new Set(renderOptions.noFallbackRoutes) : undefined;
+                    const route = __pagesEntry.matchPageRoute?.(pagesUrl, stageRequest, excluded)?.route;
+                    return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesEntry.hasRequestAwareDocument, route?.runsInitialProps === true, renderOptions?.reportNoFallback ? { routes: renderOptions.noFallbackRoutes ?? [] } : undefined);
                   },
                 }
               : {}),
@@ -2300,6 +2342,12 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       : ""
   }
   rootParamNamesByPattern: rootParamNamesMap,
+  resolvePrerenderParamMatchingPolicies() {
+    return __resolveAppParamMatchingPolicies(routes, {
+      cacheComponents: ${cacheComponents},
+      ensureRouteLoaded: __ensureRouteLoaded,
+    });
+  },
   setNavigationContext,
   skipProxyUrlNormalize: ${JSON.stringify(config?.skipProxyUrlNormalize ?? false)},
   skipTrailingSlashRedirect: ${JSON.stringify(config?.skipTrailingSlashRedirect ?? false)},
