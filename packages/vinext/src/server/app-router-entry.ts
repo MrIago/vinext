@@ -35,6 +35,8 @@ import rscHandler, {
   __prerenderSecret as __rscPrerenderSecret,
 } from "virtual:vinext-rsc-entry";
 import { runWithExecutionContext, type ExecutionContextLike } from "vinext/shims/request-context";
+import { withCloudflarePlatform } from "./worker-cloudflare-platform.js";
+import { maybeGetSkewProtectionResponse } from "./skew-protection.js";
 import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 // @ts-expect-error -- virtual module resolved by vinext at build time
 import { registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
@@ -45,6 +47,7 @@ import { readImageOptimizationSignal } from "./image-optimization.js";
 import { createStaticAssetRequest, resolveStaticAssetSignal } from "./worker-utils.js";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import {
+  canonicalRequestUrlView,
   cloneRequestWithHeaders,
   cloneRequestWithUrl,
   filterInternalHeaders,
@@ -75,7 +78,7 @@ import {
   createWorkerPrerenderDiscoveryContext,
   createWorkerPrerenderReadinessResponse,
 } from "./worker-prerender-discovery.js";
-import { traceFrameworkRequest } from "./request-tracing.js";
+import { getRequestReceivedTime, traceFrameworkRequest } from "./request-tracing.js";
 import type { VinextRequestStageContext } from "./multi-stage.js";
 
 // Precompute the path components used for `_next/static/*` 404 short-circuit
@@ -109,10 +112,14 @@ export default {
     env?: WorkerAssetEnv,
     ctx?: ExecutionContextLike & VinextRequestStageContext,
   ): Promise<Response> {
+    const skewed = maybeGetSkewProtectionResponse(request, env, ctx);
+    if (skewed) return skewed;
     const handleFetch = async () => {
+      const receivedAt = getRequestReceivedTime();
       await __ensureInstrumentation(ctx);
       const url = new URL(request.url);
       return traceFrameworkRequest({
+        receivedAt,
         callback: async () =>
           applyCdnResponseIdentityHeaders(await handleRequest(request, env, ctx), request),
         getStatus: (response) => response?.status,
@@ -122,7 +129,8 @@ export default {
         target: url.pathname + url.search,
       });
     };
-    return ctx ? runWithExecutionContext(ctx, handleFetch) : handleFetch();
+    const run = () => (ctx ? runWithExecutionContext(ctx, handleFetch) : handleFetch());
+    return withCloudflarePlatform(request, env, ctx, run);
   },
 };
 
@@ -188,7 +196,8 @@ async function handleRequest(
     const cacheability = await import("./cacheability-request.js");
     const admissionContext = cacheability.createWorkerCacheabilityAdmissionContext(
       ctx,
-      request,
+      // Admit the pathname the RSC handler routes, so `/%61bout` is `/about`.
+      canonicalRequestUrlView(request),
       __rscCacheabilityManifest,
       process.env.__VINEXT_BUILD_ID,
       requiresCompletedResponseAdmission,

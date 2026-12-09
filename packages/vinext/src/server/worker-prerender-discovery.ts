@@ -2,17 +2,27 @@ import type { ExecutionContextLike } from "vinext/shims/request-context";
 import {
   VINEXT_EXPECTED_WORKER_VERSION_HEADER,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
+  VINEXT_PRERENDER_NOT_FOUND_PATH,
+  VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
   VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH,
+  VINEXT_PRERENDER_PARAM_MATCHING_PATH,
+  VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
+  VINEXT_PRERENDER_SEGMENT_DATA_PATH,
   VINEXT_PRERENDER_READINESS_HEADER,
   VINEXT_PRERENDER_READINESS_PATH,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
 } from "./headers.js";
+import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 
 const PRERENDER_DISCOVERY_PATHS = new Set([
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
   VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH,
+  VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
+  VINEXT_PRERENDER_PARAM_MATCHING_PATH,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
+  VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
+  VINEXT_PRERENDER_SEGMENT_DATA_PATH,
   VINEXT_PRERENDER_READINESS_PATH,
 ]);
 
@@ -31,6 +41,11 @@ export function workerCapabilityMatches(provided: string, expected: string): boo
   return mismatch === 0;
 }
 
+/** The pathname routing sees for `request`, with unreserved escapes decoded. */
+function canonicalPathname(request: Request): string {
+  return decodePercentEncodedUnreserved(new URL(request.url).pathname);
+}
+
 /**
  * Respond to an authenticated staged-version readiness request without
  * invoking middleware, routing, or rendering. The CDN adapter validates the
@@ -41,9 +56,12 @@ export function createWorkerPrerenderReadinessResponse(
   request: Request,
 ): Response | null {
   // Keep the ordinary request path to one cheap string scan. Only parse the
-  // URL when it could be the reserved readiness endpoint.
-  if (!request.url.includes(VINEXT_PRERENDER_READINESS_PATH)) return null;
-  if (new URL(request.url).pathname !== VINEXT_PRERENDER_READINESS_PATH) return null;
+  // URL when it could be the reserved readiness endpoint, in any spelling
+  // that routing canonicalizes to it (`/__v%69next/...`).
+  if (!request.url.includes(VINEXT_PRERENDER_READINESS_PATH) && !request.url.includes("%")) {
+    return null;
+  }
+  if (canonicalPathname(request) !== VINEXT_PRERENDER_READINESS_PATH) return null;
 
   if (
     ctx.isPrerenderPathDiscovery !== true ||
@@ -64,6 +82,28 @@ export function createWorkerPrerenderReadinessResponse(
       [VINEXT_PRERENDER_READINESS_HEADER]: "1",
     },
   });
+}
+
+/**
+ * Whether a Worker answers this request as the prerender's not-found
+ * endpoint: only the exact unprefixed path, only while `VINEXT_PRERENDER=1`,
+ * and only with the current build's capability, compared in constant time.
+ * Any other request for the path, including every request to a deployed
+ * Worker, is routed like any other.
+ */
+export function isWorkerPrerenderNotFoundRequest(
+  request: Request,
+  expectedSecret: string | null | undefined,
+): boolean {
+  if (typeof process === "undefined" || process.env.VINEXT_PRERENDER !== "1") return false;
+  if (!request.url.includes(VINEXT_PRERENDER_NOT_FOUND_PATH)) return false;
+  const providedSecret = request.headers.get(VINEXT_PRERENDER_SECRET_HEADER);
+  return (
+    !!expectedSecret &&
+    !!providedSecret &&
+    workerCapabilityMatches(providedSecret, expectedSecret) &&
+    new URL(request.url).pathname === VINEXT_PRERENDER_NOT_FOUND_PATH
+  );
 }
 
 /**
@@ -88,8 +128,7 @@ export function createWorkerPrerenderDiscoveryContext(
     return base;
   }
 
-  const pathname = new URL(request.url).pathname;
-  if (!isWorkerPrerenderDiscoveryPath(pathname)) return base;
+  if (!isWorkerPrerenderDiscoveryPath(canonicalPathname(request))) return base;
 
   return { ...base, isPrerenderPathDiscovery: true };
 }

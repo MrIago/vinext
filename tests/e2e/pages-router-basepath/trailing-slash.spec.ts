@@ -29,14 +29,27 @@ function getRawPath(path: string): Promise<{ body: string; location?: string; st
 }
 
 test.describe("basePath + trailingSlash", () => {
-  test("preserves raw spelling while adding a trailing slash", async () => {
+  test("canonicalizes unreserved escapes before adding a trailing slash", async () => {
+    // `%68` is the unreserved `h`, so the request is `/docs/hello`.
     const redirect = await getRawPath("/docs/%68ello");
     expect(redirect.status).toBe(308);
-    expect(redirect.location).toBe("/docs/%68ello/");
+    expect(redirect.location).toBe("/docs/hello/");
 
     const alias = await getRawPath("/docs/%68ello/");
-    expect(alias.status).toBe(404);
-    expect(alias.body).not.toContain("Hello");
+    expect(alias.status).toBe(200);
+    expect(alias.body).toContain("hello page");
+  });
+
+  test("redirects the bare basePath to its trailing-slash root", async () => {
+    // Next.js's priority `basePath` → `basePath/` redirect (load-custom-routes.ts).
+    for (const [path, location] of [
+      ["/docs", "/docs/"],
+      ["/docs?query=true", "/docs/?query=true"],
+    ]) {
+      const redirect = await getRawPath(path);
+      expect(redirect.status, path).toBe(308);
+      expect(redirect.location, path).toBe(location);
+    }
   });
 
   test("canonicalizes dot segments before basePath and trailing-slash handling", async () => {

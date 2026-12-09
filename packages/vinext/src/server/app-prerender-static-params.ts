@@ -1,4 +1,14 @@
-import { pickRootParams, runWithRootParamsScope, type RootParams } from "vinext/shims/root-params";
+import {
+  pickRootParams,
+  runWithGenerateStaticParamsRootParams,
+  runWithRootParamsScope,
+  type RootParams,
+} from "vinext/shims/root-params";
+import {
+  readEmptyGenerateStaticParamsErrorFactory,
+  throwEmptyGenerateStaticParamsError,
+} from "vinext/shims/internal/empty-generate-static-params-error";
+import { patternToNextRoute } from "../routing/route-pattern.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { shareIsolatePromise } from "./isolate-shared-promise.js";
 
@@ -13,6 +23,16 @@ type GenerateStaticParamsFunction = (input: { params: RootParams }) => unknown;
 type AppPrerenderStaticParamsResolverInput = {
   params: RootParams;
   rejectEmptyResults?: boolean;
+  /**
+   * Under Cache Components an empty result throws, from the module's
+   * compiler-injected factory (build/static-paths/app.ts:795,812).
+   */
+  throwOnEmptyResults?: boolean;
+  /**
+   * The route being built, as a vinext pattern. A root param error names it,
+   * as Next.js names its work store's route.
+   */
+  route?: string;
 };
 
 type AppPrerenderStaticParamsResolver = (input: AppPrerenderStaticParamsResolverInput) => unknown;
@@ -81,15 +101,17 @@ export function createAppPrerenderStaticParamsResolver(
   );
   if (usableSources.length === 0) return null;
 
-  const filterRootParams = (params: RootParams): RootParams =>
-    pickRootParams(params, rootParamNames ?? []);
-
   // Resolve lazy page modules once, on first invocation (prerender time), and
   // memoize the combined function list. Dedup concurrent callers. Resolution
   // preserves `sources` order: each source maps to its eager function or its
   // awaited lazy function, then non-functions are dropped. The request that
   // starts the shared resolution stays alive until it settles.
   let resolvedFns: GenerateStaticParamsFunction[] | null = null;
+  // Each module's compiler-injected empty result error factory, by the
+  // generateStaticParams it exports (app-segments.ts:102-109 in Next.js).
+  const emptyErrorFactories = new Map<GenerateStaticParamsFunction, () => Error>();
+  const rejectEmptyResult = (fn: GenerateStaticParamsFunction): never =>
+    throwEmptyGenerateStaticParamsError(emptyErrorFactories.get(fn));
   let resolvePromise: Promise<GenerateStaticParamsFunction[]> | null = null;
   const resolveFns = (): Promise<GenerateStaticParamsFunction[]> => {
     if (resolvedFns) return Promise.resolve(resolvedFns);
@@ -104,7 +126,10 @@ export function createAppPrerenderStaticParamsResolver(
                 mod && typeof mod === "object"
                   ? (mod as { generateStaticParams?: unknown }).generateStaticParams
                   : undefined;
-              return isGenerateStaticParamsFunction(fn) ? fn : null;
+              if (!isGenerateStaticParamsFunction(fn)) return null;
+              const createEmptyParamsError = readEmptyGenerateStaticParamsErrorFactory(mod);
+              if (createEmptyParamsError) emptyErrorFactories.set(fn, createEmptyParamsError);
+              return fn;
             }),
           );
           resolvedFns = maybeFns.filter((fn): fn is GenerateStaticParamsFunction => fn !== null);
@@ -117,6 +142,10 @@ export function createAppPrerenderStaticParamsResolver(
 
   return async (input) => {
     const fns = await resolveFns();
+    // Each generator sees as root params only those its parent params provide.
+    const route = patternToNextRoute(input.route ?? "");
+    const runWithParentRootParams = <T>(parentParams: RootParams, fn: () => Promise<T>) =>
+      runWithGenerateStaticParamsRootParams(route, parentParams, rootParamNames ?? [], fn);
     // No generateStaticParams export anywhere for this pattern. Return null (not
     // []) so the prerender driver treats it as "no static params" — skipping
     // the route, or erroring under `output: export` — exactly as it did when an
@@ -128,12 +157,12 @@ export function createAppPrerenderStaticParamsResolver(
       // Wrap the single source in the same non-array/non-object guards as the
       // multi-source composition path so the contract is uniform regardless of
       // how many sources were composed.
-      const picked = filterRootParams(input.params);
-      return runWithRootParamsScope(picked, async () => {
+      return runWithParentRootParams(input.params, async () => {
         const result = await single({ params: input.params });
         if (!Array.isArray(result)) {
           return invalidGenerateStaticParamsResult("generateStaticParams must return an array");
         }
+        if (result.length === 0 && input.throwOnEmptyResults) rejectEmptyResult(single);
         for (const item of result) {
           if (!isRootParams(item)) {
             return invalidGenerateStaticParamsResult(
@@ -155,9 +184,7 @@ export function createAppPrerenderStaticParamsResolver(
       const hasParentSets = paramSets.length > 0;
 
       for (const parentParams of hasParentSets ? paramSets : [{}]) {
-        const rootScope = filterRootParams(parentParams);
-
-        const result = await runWithRootParamsScope(rootScope, async () =>
+        const result = await runWithParentRootParams(parentParams, async () =>
           generateStaticParams({ params: parentParams }),
         );
 
@@ -165,6 +192,7 @@ export function createAppPrerenderStaticParamsResolver(
           return invalidGenerateStaticParamsResult("generateStaticParams must return an array");
         }
         if (result.length === 0) {
+          if (input.throwOnEmptyResults) rejectEmptyResult(generateStaticParams);
           if (input.rejectEmptyResults) return [];
           if (hasParentSets) nextParamSets.push(parentParams);
           continue;
@@ -192,18 +220,23 @@ type CallAppPrerenderStaticParamsOptions = {
   params: RootParams;
   pattern: string;
   rejectEmptyResults?: boolean;
+  /** The route being built, when the pattern is a shared layout's key. */
+  route?: string;
   rootParamNamesByPattern: Record<string, readonly string[] | undefined>;
+  throwOnEmptyResults?: boolean;
 };
 
 export async function callAppPrerenderStaticParams(
   options: CallAppPrerenderStaticParamsOptions,
 ): Promise<unknown> {
   const picked = pickRootParams(options.params, options.rootParamNamesByPattern[options.pattern]);
+  const route = options.route ?? options.pattern;
   return runWithRootParamsScope(picked, () =>
-    options.fn(
-      options.rejectEmptyResults
-        ? { params: options.params, rejectEmptyResults: true }
-        : { params: options.params },
-    ),
+    options.fn({
+      params: options.params,
+      route,
+      ...(options.rejectEmptyResults ? { rejectEmptyResults: true } : {}),
+      ...(options.throwOnEmptyResults ? { throwOnEmptyResults: true } : {}),
+    }),
   );
 }

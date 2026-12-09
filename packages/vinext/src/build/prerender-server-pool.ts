@@ -15,11 +15,11 @@
  */
 import { fork, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "pathslash";
 import { fileURLToPath } from "node:url";
 import { PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
 import { startProdServer } from "../server/prod-server.js";
+import { FATAL_UNHANDLED_NEXT_API_EXIT_CODE } from "../server/socket-error-backstop.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_ENTRY = path.join(__dirname, "prerender-server-entry.js");
@@ -34,22 +34,6 @@ export function prerenderPoolAvailable(): boolean {
   return fs.existsSync(WORKER_ENTRY);
 }
 
-/** Hard cap on render processes. Beyond this the main thread (which collects
- * HTML and writes files) becomes the bottleneck, so more workers don't help. */
-const MAX_POOL_SIZE = 8;
-/** Don't fork a dedicated process unless a worker gets at least this many
- * routes — below this the fork + bundle-import startup cost outweighs the
- * parallel-render saving (measured: a 2-worker pool only reliably beats the
- * single server from ~50 routes/worker up). */
-const MIN_ROUTES_PER_WORKER = 48;
-/** Rough memory budget reserved for the main build process plus its in-process
- * prerender server. */
-const APPROX_MAIN_PROCESS_BYTES = 768 * 1024 * 1024;
-/** Rough memory budget per worker (a worker loads the whole server bundle).
- * Used with total system memory as a coarse upper bound on constrained machines
- * so K render processes don't OOM. Deliberately under-forks rather than risking
- * OOM; measured mid-size apps are usually lower (~260-380 MB/worker). */
-const APPROX_BYTES_PER_WORKER = 768 * 1024 * 1024;
 /** Per-worker readiness timeout. */
 const WORKER_READY_TIMEOUT_MS = 60_000;
 /** Best-effort close timeout so build cleanup is not blocked forever by a wedged child. */
@@ -96,6 +80,8 @@ type PrerenderServerOptions = {
   rscEntryPath?: string;
   serverDir?: string;
   serverEntryPath?: string;
+  /** Client build output, when not `<outDir>/client` (Nitro's public dir). */
+  clientDir?: string;
 };
 
 /**
@@ -137,29 +123,6 @@ export async function startPrerenderProdServer(
   };
 }
 
-/**
- * Choose how many render processes to fork for `routeCount` routes.
- *
- * Returns 1 to mean "don't fork — render in-process as before" (small apps,
- * single/dual-core, low memory, or an explicit `--prerender-concurrency 1`).
- * `maxOverride` comes from `--prerender-concurrency`, which caps both the
- * number of in-flight route fetches and the worker count (the default is capped
- * at `min(cores, 8)`).
- */
-export function resolvePrerenderPoolSize(routeCount: number, maxOverride?: number): number {
-  const cores = Math.max(1, os.availableParallelism());
-  // Leave one core for the main thread (fetch + file writes) and OS.
-  const byCores = Math.max(1, Math.min(cores - 1, MAX_POOL_SIZE));
-  // Cap by total memory, reserving room for the main process/in-process server
-  // first. This is still a coarse upper bound (not live free memory), so worker
-  // OOMs remain fatal via assertHealthy().
-  const memoryForWorkers = Math.max(0, os.totalmem() - APPROX_MAIN_PROCESS_BYTES);
-  const byMemory = Math.max(1, Math.floor(memoryForWorkers / APPROX_BYTES_PER_WORKER));
-  const cap = maxOverride && maxOverride > 0 ? Math.min(maxOverride, byCores) : byCores;
-  const byRoutes = Math.floor(routeCount / MIN_ROUTES_PER_WORKER);
-  return Math.max(1, Math.min(cap, byMemory, byRoutes));
-}
-
 function getErrorCauseCode(err: unknown): string | undefined {
   if (!(err instanceof Error)) return undefined;
   const cause = err.cause as { code?: unknown } | undefined;
@@ -184,7 +147,14 @@ export async function startPrerenderServerPool(
   size: number,
   options: PrerenderServerOptions & { entry?: string; silent?: boolean } = {},
 ): Promise<PrerenderServerPool> {
-  const { entry = WORKER_ENTRY, rscEntryPath, serverDir, serverEntryPath, silent = true } = options;
+  const {
+    entry = WORKER_ENTRY,
+    rscEntryPath,
+    serverDir,
+    serverEntryPath,
+    clientDir,
+    silent = true,
+  } = options;
   const children: ChildProcess[] = [];
   let shuttingDown = false;
   let crash: { port?: number; code: number | null; signal: NodeJS.Signals | null } | null = null;
@@ -207,6 +177,7 @@ export async function startPrerenderServerPool(
           ...(rscEntryPath ? { VINEXT_PRERENDER_RSC_ENTRY_PATH: rscEntryPath } : {}),
           ...(serverDir ? { VINEXT_PRERENDER_SERVER_DIR: serverDir } : {}),
           ...(serverEntryPath ? { VINEXT_PRERENDER_SERVER_ENTRY_PATH: serverEntryPath } : {}),
+          ...(clientDir ? { VINEXT_PRERENDER_CLIENT_DIR: clientDir } : {}),
           ...(silent ? {} : { VINEXT_PRERENDER_SERVER_LOG: "1" }),
           // enablePrerenderSourceMaps turns source maps on in the build
           // process at runtime; carry that over to the child.
@@ -236,8 +207,14 @@ export async function startPrerenderServerPool(
             const port = msg.port;
             // Once ready, a later exit before close() is a crash — record it so
             // assertHealthy() can fail the build instead of shipping partial output.
+            // An exit seen during close() is one too unless close() caused it:
+            // close() kills with SIGKILL, so any exit code or other signal means
+            // the worker had already exited (e.g. a fatal error after the last
+            // response) before its exit was observed. A SIGKILL death racing
+            // close() (an OOM kill) can't be told apart from close()'s.
             child.once("exit", (code, signal) => {
-              if (!shuttingDown && !crash) {
+              const closedByUs = code === null && signal === "SIGKILL";
+              if (!crash && (!shuttingDown || !closedByUs)) {
                 // First crash is enough to fail the build; keep the earliest
                 // port/code in the error rather than collecting every exit.
                 crash = { port, code, signal };
@@ -285,11 +262,20 @@ export async function startPrerenderServerPool(
     };
     const assertHealthy = (): void => {
       if (crash) {
+        // Killed by a signal (the OOM killer's SIGKILL, V8's heap-limit abort)
+        // the worker printed nothing useful; an exit code means it ran its
+        // own exit path, which may have printed an error to the inherited
+        // stderr.
+        const reason =
+          crash.signal !== null
+            ? `This is often an out-of-memory kill — try a lower --prerender-concurrency.`
+            : crash.code === FATAL_UNHANDLED_NEXT_API_EXIT_CODE
+              ? `A Next.js API that uses exceptions to signal framework behavior was uncaught; its error is printed above.`
+              : `Any error it printed is above.`;
         throw new Error(
           `[vinext] A prerender render worker (port ${crash.port}) exited unexpectedly ` +
             `(code ${crash.code}, signal ${crash.signal}) during the build. ` +
-            `Prerender output is incomplete; failing the build. ` +
-            `This is often an out-of-memory kill — try a lower --prerender-concurrency.`,
+            `Prerender output is incomplete; failing the build. ${reason}`,
         );
       }
       if (renderTransportError) {

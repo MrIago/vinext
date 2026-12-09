@@ -4,20 +4,33 @@ import type { MiddlewareResponseMergeOptions } from "./middleware-response-heade
 import {
   beginRouteCacheability,
   markRouteCacheabilityDynamic,
+  resetRouteCacheability,
 } from "vinext/shims/cacheability-classification";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { pagesRouteHasPriorityOverAppRoute } from "./hybrid-route-priority.js";
 import { isLocaleRedirect, markLocaleRedirect } from "./pages-i18n.js";
 import type { RuntimePagesDataKind } from "./pages-route-data-kind.js";
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
-import { VINEXT_PRERENDER_NOT_FOUND_HEADER } from "./headers.js";
-import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
+import {
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PAGES_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+} from "./headers.js";
+import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
+import { resetFrameworkRequestRoute } from "./request-tracing.js";
+import { stripInheritedResponseStageCookies } from "./response-stage-policy.js";
 import { mergeHeaders } from "./worker-utils.js";
 import { stripBasePath } from "../utils/base-path.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
+import { mergeMiddlewareResponseHeaders } from "./middleware-response-headers.js";
+import { applyRouteHandlerMiddlewareContext as applyMiddlewareHeadersToResponse } from "./app-route-handler-middleware-context.js";
 
 export type PagesEntry = {
-  getRuntimePageDataKind?: (url: string, request: Request) => RuntimePagesDataKind;
+  getRuntimePageDataKind?: (
+    url: string,
+    request: Request,
+    excludedPatterns?: ReadonlySet<string>,
+  ) => RuntimePagesDataKind;
   handleApiRoute?: (
     request: Request,
     url: string,
@@ -25,18 +38,41 @@ export type PagesEntry = {
     trustedRevalidateOrigin: string | undefined,
     edgeRuntime: EdgeApiExecutionRuntime,
     initialResponseHeaders?: Headers,
+    middlewareResponseHeaders?: Headers,
   ) => Promise<Response> | Response;
   matchApiRoute?: (url: string, request: Request) => PagesRouteMatch | null;
-  matchPageRoute?: (url: string, request: Request) => PagesRouteMatch | null;
+  matchPageRoute?: (
+    url: string,
+    request: Request,
+    excludedPatterns?: ReadonlySet<string>,
+  ) => PagesRouteMatch | null;
   renderPage?: (
     request: Request,
     url: string,
     query: Record<string, unknown>,
     parsedUrl: unknown,
     middlewareRequestHeaders?: Headers | null,
-    options?: { isDataReq?: boolean },
+    options?: PagesFallbackRenderOptions,
     initialResponseHeaders?: Headers,
   ) => Promise<Response> | Response;
+};
+
+type PagesFallbackRenderOptions = {
+  isDataReq?: boolean;
+  /** Middleware's Set-Cookie values among the render's initial headers. */
+  middlewareSetCookies?: readonly string[];
+  /** Patterns of `fallback: false` pages that rejected this path; matching skips them. */
+  noFallbackRoutes?: readonly string[];
+  /** Answer a `fallback: false` rejection with the marked 404, so routing can go on. */
+  reportNoFallback?: boolean;
+  /**
+   * Mark a document notFound 404 so the App Router can render its not-found in
+   * its place (see VINEXT_PAGES_NOT_FOUND_HEADER).
+   */
+  markNotFound?: boolean;
+  /** Render the 404 page without matching the URL, for the prerender's not-found endpoint. */
+  notFoundPage?: boolean;
+  originalUrl?: string;
 };
 
 type PagesRouteMatch = {
@@ -102,6 +138,18 @@ type RenderPagesFallbackOptions = {
   requestBasePath?: string;
   /** The shared cache entry answers every host; a request-time render is not stored. */
   sharedAcrossHosts?: boolean;
+  /**
+   * Patterns of `fallback: false` pages that rejected this path, which the
+   * request owns across every call. Matching skips them, and a page that
+   * rejects the path joins them while routing goes on to the next matching
+   * route of either router, as in Next.js (`NoFallbackError`).
+   */
+  noFallbackRoutes?: Set<string>;
+  /**
+   * Return a rejection as the marked 404 instead of routing on, for the
+   * request stage that dispatched this render to route on itself.
+   */
+  returnNoFallbackRejection?: boolean;
   url: URL;
 };
 
@@ -116,7 +164,15 @@ function applyPagesMiddlewareContext(
   const middlewareHeaders: Record<string, string | string[]> = {};
   if (middlewareContext.headers) {
     for (const [key, value] of middlewareContext.headers) {
-      if (key.toLowerCase() !== "set-cookie") {
+      const lowerKey = key.toLowerCase();
+      // Only the Pages renderer may mark its notFound 404 for the App Router,
+      // and only the page handler's own `fallback: false` rejection carries
+      // the no-fallback marker; a copy middleware staged must not turn an
+      // ordinary 404 into one, as the Pages request pipeline also ensures.
+      if (lowerKey === VINEXT_PAGES_NOT_FOUND_HEADER) continue;
+      // Nor may middleware forge the prerender's render error marker.
+      if (lowerKey === VINEXT_PRERENDER_RENDER_ERROR_HEADER) continue;
+      if (key !== "set-cookie" && key !== VINEXT_PAGES_NO_FALLBACK_HEADER) {
         middlewareHeaders[key] = value;
       }
     }
@@ -127,6 +183,30 @@ function applyPagesMiddlewareContext(
   }
 
   return mergeHeaders(response, middlewareHeaders, middlewareContext.status ?? undefined);
+}
+
+/**
+ * Compose request-stage middleware headers onto a Pages API response returned
+ * by a response stage. The stage's API route already applied them per runtime
+ * (before a Node handler ran, ahead of an edge handler's) and removed the
+ * inherited cookies, so only headers the response lacks (for example on a
+ * stage protocol error) and middleware's cookies, ahead of the response's
+ * own, are re-added here.
+ */
+export function applyMiddlewareHeadersToStagedPagesApiResponse(
+  response: Response,
+  middlewareHeaders: Headers | null | undefined,
+): Response {
+  if (!middlewareHeaders) return response;
+  const missingHeaders = new Headers();
+  for (const [name, value] of middlewareHeaders) {
+    if (name.toLowerCase() !== "set-cookie" && !response.headers.has(name)) {
+      missingHeaders.set(name, value);
+    }
+  }
+  for (const cookie of middlewareHeaders.getSetCookie())
+    missingHeaders.append("Set-Cookie", cookie);
+  return applyMiddlewareHeadersToResponse(response, { headers: missingHeaders, status: null });
 }
 
 /**
@@ -165,8 +245,10 @@ export async function renderPagesFallback(
     middlewareContext,
     pathname = options.url.pathname,
     pagesDataRequest = null,
+    noFallbackRoutes,
     request,
     requestBasePath = "",
+    returnNoFallbackRejection = false,
     sharedAcrossHosts = false,
     url,
   } = options;
@@ -181,17 +263,9 @@ export async function renderPagesFallback(
 
   const pagesEntry = await loadPagesEntry();
 
-  let pagesRequestHeaders = middlewareContext.requestHeaders
+  const pagesRequestHeaders = middlewareContext.requestHeaders
     ? buildRequestHeaders(request.headers, middlewareContext.requestHeaders)
     : null;
-  // The App handler never hands the prerender step's 404 request to Pages,
-  // not even after a rewrite that keeps its path, so a 404 marker here was
-  // forwarded by a subrequest or set by middleware. Drop it, or the Pages
-  // handler would treat a rewrite to the 404 path as a miss.
-  if (hasPrerenderNotFoundMarker(pagesRequestHeaders ?? request.headers)) {
-    pagesRequestHeaders = new Headers(pagesRequestHeaders ?? request.headers);
-    pagesRequestHeaders.delete(VINEXT_PRERENDER_NOT_FOUND_HEADER);
-  }
 
   // Matching only reads headers. Moving the body into a header-overriding
   // clone before a Pages route claims the request would leave it unusable for
@@ -199,8 +273,8 @@ export async function renderPagesFallback(
   const matchRequest = pagesRequestHeaders
     ? new Request(request.url, { headers: pagesRequestHeaders, method: request.method })
     : request;
-  const claimPagesRequest = () =>
-    pagesRequestHeaders ? cloneRequestWithHeaders(request, pagesRequestHeaders) : request;
+  const claimPagesRequest = (source: Request = request) =>
+    pagesRequestHeaders ? cloneRequestWithHeaders(source, pagesRequestHeaders) : source;
 
   const queryIndex = pathname.indexOf("?");
   const pagesPathname = queryIndex === -1 ? pathname : pathname.slice(0, queryIndex);
@@ -239,84 +313,194 @@ export async function renderPagesFallback(
       executionContext?.trustedRevalidateOrigin,
       executionContext?.hostRuntime ?? "node",
     ] as const;
-    const pagesApiResponse = await (initialResponseHeaders
-      ? pagesEntry.handleApiRoute(...apiArgs, initialResponseHeaders)
+    // Next.js writes middleware response headers onto the Node response before
+    // a Pages API handler runs, so the handler's own setHeader() replaces them.
+    // The API route installs them itself (and appends an edge handler's after
+    // them); only middleware's status is applied here.
+    let middlewareResponseHeaders: Headers | undefined;
+    if (middlewareContext.headers) {
+      middlewareResponseHeaders = new Headers();
+      mergeMiddlewareResponseHeaders(middlewareResponseHeaders, middlewareContext.headers);
+    }
+    const pagesApiResponse = await (initialResponseHeaders || middlewareResponseHeaders
+      ? pagesEntry.handleApiRoute(...apiArgs, initialResponseHeaders, middlewareResponseHeaders)
       : pagesEntry.handleApiRoute(...apiArgs));
     // An edge API route's WebSocket upgrade cannot be rebuilt with headers.
     if (isWebSocketUpgradeResponse(pagesApiResponse)) return pagesApiResponse;
     const draftCookie = getDraftModeCookieHeader();
     return applyDraftModeCookie(
-      // A Node-runtime Pages API handler in Next.js writes to the response that
-      // already holds middleware's headers, so its challenges replace
-      // middleware's rather than joining them.
-      applyRouteHandlerMiddlewareContext(pagesApiResponse, middlewareContext, {
-        appendResponseChallenges: false,
-      }),
+      applyRouteHandlerMiddlewareContext(pagesApiResponse, { ...middlewareContext, headers: null }),
       draftCookie,
     );
   }
 
   if (typeof pagesEntry.renderPage !== "function") return null;
+  const renderPage = pagesEntry.renderPage;
   const hasPageMatcher = typeof pagesEntry.matchPageRoute === "function";
-  const pageMatch = hasPageMatcher
-    ? (pagesEntry.matchPageRoute?.(pagesUrl, matchRequest) ?? null)
-    : null;
-  if (hasPageMatcher && pageMatch === null) return null;
-  if (pageMatch !== null && matchKind === "static" && pageMatch.route.isDynamic) return null;
-  if (pageMatch !== null && matchKind === "dynamic" && !pageMatch.route.isDynamic) return null;
-  if (
-    appRouteMatch !== null &&
-    (pageMatch === null || !pagesRouteHasPriorityOverAppRoute(pageMatch.route, appRouteMatch.route))
-  ) {
-    return null;
-  }
-  if (pageMatch !== null) {
-    // The bridge runs in the App request environment, while the Pages renderer
-    // can use a separate module graph. Register ownership here so the outer
-    // admission finalizer can apply the Pages manifest decision.
-    beginRouteCacheability("pages-page", pageMatch.route.pattern);
-    const runtimeDataKind = sharedAcrossHosts
-      ? pagesEntry.getRuntimePageDataKind?.(pagesUrl, matchRequest)
-      : undefined;
-    if (runtimeDataKind === "server" || runtimeDataKind === "initial") {
-      // The build keeps the host in the key of a page that names getInitialProps,
-      // or under a custom _app that does. One an imported wrapper attaches is only
-      // seen here, after the key was chosen, and it can read the host this entry
-      // is shared across, so the render isn't stored. It counts as dynamic, as
-      // Next.js counts a getInitialProps page, so a Workers Cache probe of
-      // the shared dispatch classifies it as one too.
-      markRouteCacheabilityDynamic("getInitialProps render shares a cache entry across hosts");
+  let lastRejectedPattern: string | undefined;
+  // With no Pages route left to answer, the last page that rejected the path
+  // owns the request again, as the rejecting page's own 404 does in a Pages
+  // app, until an App route that renders claims it.
+  const passOn = (): null => {
+    if (lastRejectedPattern !== undefined) {
+      beginRouteCacheability("pages-page", lastRejectedPattern);
     }
+    return null;
+  };
+  for (;;) {
+    const pageMatch = hasPageMatcher
+      ? ((noFallbackRoutes?.size
+          ? pagesEntry.matchPageRoute?.(pagesUrl, matchRequest, noFallbackRoutes)
+          : pagesEntry.matchPageRoute?.(pagesUrl, matchRequest)) ?? null)
+      : null;
+    if (hasPageMatcher && pageMatch === null) return passOn();
+    if (pageMatch !== null && matchKind === "static" && pageMatch.route.isDynamic) return passOn();
+    if (pageMatch !== null && matchKind === "dynamic" && !pageMatch.route.isDynamic)
+      return passOn();
+    if (
+      appRouteMatch !== null &&
+      (pageMatch === null ||
+        !pagesRouteHasPriorityOverAppRoute(pageMatch.route, appRouteMatch.route))
+    ) {
+      return passOn();
+    }
+    if (pageMatch !== null) {
+      // The bridge runs in the App request environment, while the Pages renderer
+      // can use a separate module graph. Register ownership here so the outer
+      // admission finalizer can apply the Pages manifest decision.
+      beginRouteCacheability("pages-page", pageMatch.route.pattern);
+      const runtimeDataKind = sharedAcrossHosts
+        ? noFallbackRoutes?.size
+          ? pagesEntry.getRuntimePageDataKind?.(pagesUrl, matchRequest, noFallbackRoutes)
+          : pagesEntry.getRuntimePageDataKind?.(pagesUrl, matchRequest)
+        : undefined;
+      if (runtimeDataKind === "server" || runtimeDataKind === "initial") {
+        // The build keeps the host in the key of a page that names getInitialProps,
+        // or under a custom _app that does. One an imported wrapper attaches is only
+        // seen here, after the key was chosen, and it can read the host this entry
+        // is shared across, so the render isn't stored. It counts as dynamic, as
+        // Next.js counts a getInitialProps page, so a Workers Cache probe of
+        // the shared dispatch classifies it as one too.
+        markRouteCacheabilityDynamic("getInitialProps render shares a cache entry across hosts");
+      }
+    }
+    const reportsNoFallback = noFallbackRoutes !== undefined && pageMatch !== null;
+    // A page that may reject the path renders on a copy, so the route that
+    // answers once routing resumes still receives the request body.
+    const rendersOnCopy = reportsNoFallback && request.body !== null && !request.bodyUsed;
+    const pagesRequest = claimPagesRequest(rendersOnCopy ? request.clone() : request);
+    const renderRequestUrl = new URL(pagesDataRequest?.url ?? pagesRequest.url);
+    if (!pagesDataRequest) {
+      renderRequestUrl.pathname = stripBasePath(renderRequestUrl.pathname, requestBasePath);
+    }
+    const renderRequest =
+      renderRequestUrl.href === pagesRequest.url
+        ? pagesRequest
+        : cloneRequestWithUrl(pagesRequest, renderRequestUrl.href);
+    const renderArgs = [
+      renderRequest,
+      pagesUrl,
+      {},
+      getRequestExecutionContext() ?? undefined,
+      middlewareContext.requestHeaders,
+    ] as const;
+    // A document request is marked; a data request keeps its JSON notFound.
+    const marksNotFound = !isDataRequest && !pagesDataRequest;
+    const renderOptions: PagesFallbackRenderOptions | undefined =
+      isDataRequest || reportsNoFallback || marksNotFound
+        ? {
+            ...(isDataRequest ? { isDataReq: true } : {}),
+            ...(marksNotFound ? { markNotFound: true } : {}),
+            ...(reportsNoFallback
+              ? {
+                  reportNoFallback: true,
+                  ...(noFallbackRoutes.size > 0 ? { noFallbackRoutes: [...noFallbackRoutes] } : {}),
+                }
+              : {}),
+          }
+        : undefined;
+    // Like Next.js, the page's `res` starts with middleware's cookies, so its
+    // setHeader("Set-Cookie") keeps them first and dedupes against them. They
+    // are removed again here, and applyPagesMiddlewareContext() merges them.
+    const middlewareSetCookies = middlewareContext.headers?.getSetCookie() ?? [];
+    let pagesRes: Response;
+    if (middlewareSetCookies.length > 0) {
+      const middlewareCookieHeaders = new Headers();
+      for (const cookie of middlewareSetCookies) {
+        middlewareCookieHeaders.append("Set-Cookie", cookie);
+      }
+      const renderHeaders = new Headers(initialResponseHeaders);
+      for (const cookie of middlewareSetCookies) renderHeaders.append("Set-Cookie", cookie);
+      pagesRes = stripInheritedResponseStageCookies(
+        await renderPage(...renderArgs, { ...renderOptions, middlewareSetCookies }, renderHeaders),
+        middlewareCookieHeaders,
+      );
+    } else {
+      pagesRes = await (initialResponseHeaders
+        ? renderPage(...renderArgs, renderOptions, initialResponseHeaders)
+        : renderOptions
+          ? renderPage(...renderArgs, renderOptions)
+          : renderPage(...renderArgs));
+    }
+    if (pagesRes.status === 404 && pageMatch === null) return passOn();
+    if (
+      reportsNoFallback &&
+      pagesRes.status === 404 &&
+      pagesRes.headers.get(VINEXT_PAGES_NO_FALLBACK_HEADER) ===
+        pagesNoFallbackHeaderValue(pageMatch.route.pattern)
+    ) {
+      // Best effort: a tee branch's cancel settles only once the original the
+      // next route reads is consumed too, so awaiting it would hang.
+      if (!renderRequest.bodyUsed) void renderRequest.body?.cancel().catch(() => {});
+      if (returnNoFallbackRejection) {
+        // The request stage routes on with its own copy of the body.
+        if (rendersOnCopy) void request.body?.cancel().catch(() => {});
+        return pagesRes;
+      }
+      // Next.js routes the request on without the page, to the next matching
+      // route of either router, then the remaining rewrites, then the App
+      // not-found page. The rejecting page no longer owns the request.
+      await pagesRes.body?.cancel();
+      noFallbackRoutes.add(pageMatch.route.pattern);
+      lastRejectedPattern = pageMatch.route.pattern;
+      resetRouteCacheability();
+      resetFrameworkRequestRoute();
+      continue;
+    }
+    // The page answered on a copy, so nothing reads the original body, nor
+    // the copy if the page left it unread.
+    if (rendersOnCopy) {
+      void request.body?.cancel().catch(() => {});
+      if (!renderRequest.bodyUsed) void renderRequest.body?.cancel().catch(() => {});
+    }
+    const response = applyDraftModeCookie(
+      applyPagesMiddlewareContext(pagesRes, middlewareContext),
+      getDraftModeCookieHeader(),
+    );
+    return isLocaleRedirect(pagesRes) ? markLocaleRedirect(response) : response;
   }
-  const pagesRequest = claimPagesRequest();
-  const renderRequestUrl = new URL(pagesDataRequest?.url ?? pagesRequest.url);
-  if (!pagesDataRequest) {
-    renderRequestUrl.pathname = stripBasePath(renderRequestUrl.pathname, requestBasePath);
+}
+
+/**
+ * Render a hybrid build's Pages Router 404 page (`pages/404`, else `_error`)
+ * for `pagesUrl` without matching it, for the prerender's not-found endpoint.
+ */
+export async function renderPagesNotFound(
+  pagesEntry: PagesEntry,
+  request: Request,
+  pagesUrl: string,
+): Promise<Response> {
+  if (typeof pagesEntry.renderPage !== "function") {
+    return new Response("This page could not be found", { status: 404 });
   }
-  const renderRequest =
-    renderRequestUrl.href === pagesRequest.url
-      ? pagesRequest
-      : cloneRequestWithUrl(pagesRequest, renderRequestUrl.href);
-  const renderArgs = [
-    renderRequest,
+  return pagesEntry.renderPage(
+    request,
     pagesUrl,
     {},
     getRequestExecutionContext() ?? undefined,
-    middlewareContext.requestHeaders,
-  ] as const;
-  const pagesRes = isDataRequest
-    ? await (initialResponseHeaders
-        ? pagesEntry.renderPage(...renderArgs, { isDataReq: true }, initialResponseHeaders)
-        : pagesEntry.renderPage(...renderArgs, { isDataReq: true }))
-    : await (initialResponseHeaders
-        ? pagesEntry.renderPage(...renderArgs, undefined, initialResponseHeaders)
-        : pagesEntry.renderPage(...renderArgs));
-  if (pagesRes.status === 404 && pageMatch === null) return null;
-  const response = applyDraftModeCookie(
-    applyPagesMiddlewareContext(pagesRes, middlewareContext),
-    getDraftModeCookieHeader(),
+    null,
+    { notFoundPage: true, originalUrl: pagesUrl },
   );
-  return isLocaleRedirect(pagesRes) ? markLocaleRedirect(response) : response;
 }
 
 /**

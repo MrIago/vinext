@@ -483,6 +483,19 @@ describe("config source matching regressions", () => {
     ).toBe("/y");
   });
 
+  it("canonicalizes unreserved escapes in a local rewrite destination's pathname", () => {
+    const ctx = requestContextFromRequest(new Request("http://localhost/"));
+    const rewrite = (destination: string, pathname = "/from") =>
+      matchRewrite(pathname, [{ source: "/from", destination }], ctx);
+    expect(rewrite("/%61bout#%61")).toBe("/about#%61");
+    // Reserved and `%25` escapes stay raw, and an escaped dot segment stays a value.
+    expect(rewrite("/a%2Fb/%2561/caf%C3%A9")).toBe("/a%2Fb/%2561/caf%C3%A9");
+    expect(
+      matchRewrite("/from/%2E%2E", [{ source: "/from/:v", destination: "/x/:v/admin" }], ctx),
+    ).toBe("/x/%2E%2E/admin");
+    expect(rewrite("https://example.com/%61bout")).toBe("https://example.com/%61bout");
+  });
+
   it("keeps a matched duplicate param when a later one is unmatched", () => {
     // Next.js's regexpToFunction skips unmatched captures.
     const ctx = requestContextFromRequest(new Request("http://localhost/"));
@@ -569,7 +582,12 @@ describe("matchRedirect destinations agree with Next.js", () => {
     }
   });
 
-  it("leaves slashes captured into the host alone", () => {
+  // Next.js inserts a host param verbatim, so `foo//bar` makes the Location
+  // `https://foo//bar.example/a/b`, whose host is `foo`: a request-controlled
+  // capture moves the redirect to another host. vinext percent-encodes host
+  // params for redirects as it does for rewrites (#3916), so the host stays
+  // invalid instead (docs/reference/differences.mdx, "Rewrites and redirects").
+  it("percent-encodes slashes captured into the host", () => {
     const { normalizeRepeatedSlashes } = require("next/dist/shared/lib/utils") as {
       normalizeRepeatedSlashes: (url: string) => string;
     };
@@ -581,7 +599,8 @@ describe("matchRedirect destinations agree with Next.js", () => {
       query: {},
     });
     parsedDestination.pathname = normalizeRepeatedSlashes(parsedDestination.pathname as string);
-    const expected = formatUrl({ ...parsedDestination, query: undefined, search: "" });
+    const nextLocation = formatUrl({ ...parsedDestination, query: undefined, search: "" });
+    expect(nextLocation).toBe("https://foo//bar.example/a/b");
     expect(
       matchRedirect(
         "/r",
@@ -595,7 +614,7 @@ describe("matchRedirect destinations agree with Next.js", () => {
         ],
         requestContextFromRequest(new Request("http://localhost/r?host=foo//bar")),
       )?.destination,
-    ).toBe(expected);
+    ).toBe("https://foo%2F%2Fbar.example/a/b");
   });
 
   it("consumes template backslash escapes in non-special pathnames and hashes", () => {
@@ -630,6 +649,48 @@ describe("matchRedirect destinations agree with Next.js", () => {
         destination,
       ).toBe(expected);
     }
+  });
+
+  it("drops the prefix of a repeat param that matched nothing", () => {
+    // path-to-regexp compiles `/:path*` as one token with its `/` prefix, so
+    // an unmatched param leaves neither behind: `/old` goes to `/new`.
+    const { normalizeRepeatedSlashes } = require("next/dist/shared/lib/utils") as {
+      normalizeRepeatedSlashes: (url: string) => string;
+    };
+    for (const [destination, pathname, params] of [
+      ["/new/:path*", "/old", {}],
+      ["/new/:path*", "/old/a/b", { path: ["a", "b"] }],
+      ["/new/:path*/end", "/old", {}],
+      ["/new/:path*?x=1", "/old", {}],
+      ["/new/:path*#h", "/old", {}],
+      ["/x/:path*/y/:path*", "/old", {}],
+      ["/file.:path*", "/old", {}],
+      ["/file.:path*", "/old/txt", { path: ["txt"] }],
+      ["https://example.com/new/:path*", "/old", {}],
+    ] as const) {
+      const { parsedDestination } = prepareDestination({
+        appendParamsToQuery: false,
+        destination,
+        params,
+        query: {},
+      });
+      parsedDestination.pathname = normalizeRepeatedSlashes(parsedDestination.pathname as string);
+      const expected = formatUrl(parsedDestination);
+      expect(
+        matchRedirect(pathname, [{ source: "/old/:path*", destination, permanent: false }], ctx)
+          ?.destination,
+        `${destination} for ${pathname}`,
+      ).toBe(expected);
+    }
+    // Next.js sends an empty Location for a destination that is only the
+    // param; vinext keeps the root.
+    expect(
+      matchRedirect(
+        "/old",
+        [{ source: "/old/:path*", destination: "/:path*", permanent: false }],
+        ctx,
+      )?.destination,
+    ).toBe("/");
   });
 
   it("substitutes destinations Next.js throws on instead of failing the request", () => {

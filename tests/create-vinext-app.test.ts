@@ -242,10 +242,10 @@ describe("createVinextApp", () => {
     expect(pkg.devDependencies).toMatchObject({
       tailwindcss: "latest",
       typescript: "latest",
-      vite: "8.3.0",
+      vite: "^8",
       "@vitejs/plugin-react": "latest",
       "@vitejs/plugin-rsc": "latest",
-      "@cloudflare/vite-plugin": "^2.0.0-rc.0",
+      "@cloudflare/vite-plugin": "^2",
       cf: "latest",
     });
   });
@@ -291,10 +291,48 @@ describe("createVinextApp", () => {
       'pnpm add "vinext" "react-server-dom-webpack" "@vinext/cloudflare" "@cloudflare/workers-response-store"',
     );
     expect(calls).toContain(
-      'pnpm add -D "vite@8.3.0" "@vitejs/plugin-react" "@vitejs/plugin-rsc" "@cloudflare/vite-plugin@^2.0.0-rc.0" "cf@latest"',
+      'pnpm add -D "vite@^8" "@vitejs/plugin-react" "@vitejs/plugin-rsc" "@cloudflare/vite-plugin@^2" "cf@latest"',
     );
     expect(calls.some((command) => command.split(/\s+/).includes('"next"'))).toBe(false);
     expect(calls.some((command) => command.includes("typegen"))).toBe(false);
+  });
+
+  // Issue #3198: a pnpm install stopped by blocked build scripts must not be
+  // reported as a successful scaffold.
+  it("does not report success when pnpm blocks dependency build scripts", async () => {
+    const appPath = path.join(tmpDir, "blocked-builds-app");
+    const output: string[] = [];
+    const logSpy = vi
+      .spyOn(console, "log")
+      .mockImplementation((...args) => output.push(args.join(" ")));
+
+    try {
+      await createVinextApp({
+        appPath,
+        packageManager: "pnpm",
+        install: true,
+        git: false,
+        initOptions: cloudflareInitOptions,
+        _exec: (cmd) => {
+          if (!cmd.includes(" -D ")) return;
+          throw Object.assign(new Error("Command failed with exit code 1"), {
+            output:
+              "ERR_PNPM_IGNORED_BUILDS  Ignored build scripts: esbuild, workerd\n" +
+              'Run "pnpm approve-builds" to pick which dependencies should be allowed to run scripts.',
+          });
+        },
+      });
+    } finally {
+      logSpy.mockRestore();
+    }
+
+    const text = output.join("\n");
+    expect(text).not.toContain("Success!");
+    expect(text).toContain(
+      `Created blocked-builds-app at ${appPath}, but dependency installation is incomplete.`,
+    );
+    // The blocked dev add is still declared, so `pnpm install` can finish it.
+    expect(readPkg(appPath).devDependencies).toHaveProperty("@vitejs/plugin-react");
   });
 
   it("type-checks a Next-less generated app before vinext first runs", async () => {
@@ -550,9 +588,9 @@ describe("create-vinext-app CLI", () => {
           "cf deploy --prebuilt --mode production --worker cf-app-response-store",
       });
       expect(pkg.devDependencies).toMatchObject({
-        "@cloudflare/vite-plugin": "^2.0.0-rc.0",
+        "@cloudflare/vite-plugin": "^2",
         cf: "latest",
-        vite: "8.3.0",
+        vite: "^8",
       });
       expect(pkg.devDependencies).not.toHaveProperty("wrangler");
       expect(readFile(appPath, ".gitignore")).toContain(".cloudflare/");
@@ -610,5 +648,23 @@ describe("create-vinext-app CLI", () => {
       ),
     ).rejects.toThrow("--legacy-wrangler-cloudflare-init requires --platform=cloudflare");
     expect(fs.existsSync(appPath)).toBe(false);
+  });
+});
+
+// https://github.com/cloudflare/vinext/issues/3322: Corepack rejects a bare
+// `"packageManager": "pnpm"`, which Windows produced because `pnpm --version`
+// only resolves through a shell there.
+describe("getPackageManagerVersion", () => {
+  it("reads the version from the running package manager's user agent", async () => {
+    const { getPackageManagerVersion } = await import("../packages/create-vinext-app/src/index.js");
+    expect(
+      getPackageManagerVersion("pnpm", "pnpm/11.1.1 npm/? node/v22.21.1 win32 x64", "win32"),
+    ).toBe("11.1.1");
+  });
+
+  it("ignores another package manager's user agent", async () => {
+    const { getPackageManagerVersion } = await import("../packages/create-vinext-app/src/index.js");
+    const version = getPackageManagerVersion("pnpm", "npm/10.9.0 node/v22.21.1 linux x64");
+    expect(version === null || /^\d+\.\d+\.\d+/.test(version)).toBe(true);
   });
 });

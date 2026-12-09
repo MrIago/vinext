@@ -1,7 +1,10 @@
 import "./server-globals.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { normalizeHost } from "../config/request-context.js";
-import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
+import {
+  canonicalizeLocalDestination,
+  normalizePathnameForRouteMatchStrict,
+} from "../routing/utils.js";
 import path from "pathslash";
 import {
   getRequestExecutionContext,
@@ -10,6 +13,7 @@ import {
 } from "vinext/shims/request-context";
 import { NextFetchEvent, NextRequest } from "vinext/shims/server";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
+import { runWithMiddlewareRequestHeaders } from "vinext/shims/headers";
 import { normalizePath } from "./normalize-path.js";
 import {
   MIDDLEWARE_HEADER_PREFIX,
@@ -33,11 +37,12 @@ import {
   stripBasePath,
 } from "../utils/base-path.js";
 import { normalizeDefaultLocalePathname } from "./pages-i18n.js";
-import { nextDataMiddlewareMatchPathname } from "./pages-data-route.js";
+import { nextDataMiddlewareMatchPathname, nextUrlDataPagePathname } from "./pages-data-route.js";
 import { reportRequestError } from "./instrumentation.js";
 import { isValidNavigationSignalError } from "../utils/navigation-signal.js";
-import { frameworkTracer } from "./tracer.js";
+import { forwardMiddlewareTraceContext, traceMiddlewareExecution } from "./middleware-tracing.js";
 import { logRequestError } from "./request-error-log.js";
+import { fromFetchRequestMethod } from "./fetch-forbidden-method.js";
 
 export type MiddlewareModule = Record<string, unknown>;
 
@@ -92,10 +97,22 @@ type ExecuteMiddlewareOptions = {
   isDataRequest?: boolean;
   /**
    * The data request names a buildId other than the current build. Adapters
-   * pass it raw to middleware only under `skipProxyUrlNormalize`.
+   * pass it raw, as Next.js leaves it raw for matching.
    */
   isStaleDataRequest?: boolean;
   isProxy: boolean;
+  /**
+   * Next.js `skipProxyUrlNormalize`. Without it, middleware sees a stale data
+   * request as its page path while the matcher still tests the raw URL.
+   */
+  skipProxyUrlNormalize?: boolean;
+  /**
+   * The request the matcher's `has`/`missing` conditions test, when it differs
+   * from `request`. App Router strips the flight headers from the request
+   * middleware sees, but Next.js tests the matcher against the request as it
+   * arrived (see `middlewareMatcherRequest` in app-middleware.ts).
+   */
+  matcherRequest?: Request;
   module: MiddlewareModule;
   normalizedPathname?: string;
   /** Called only after the configured matcher accepts this request. */
@@ -164,29 +181,51 @@ function middlewareExpectedExport(isProxy: boolean): string {
   return isProxy ? "proxy" : "middleware";
 }
 
-function middlewareDisplayPath(filePath: string): string {
+export function middlewareDisplayPath(filePath: string): string {
   const fileName = path.basename(filePath);
   return path.basename(path.dirname(filePath)) === "src" ? `./src/${fileName}` : `./${fileName}`;
+}
+
+function middlewareMissingExportDescription(isProxy: boolean): string {
+  const expectedExport = middlewareExpectedExport(isProxy);
+  const migrationReason = isProxy
+    ? "- You are migrating from `middleware` to `proxy`, but haven't updated the exported function.\n"
+    : "";
+  return (
+    `This function is what Next.js runs for every request handled by this ${isProxy ? "proxy (previously called middleware)" : "middleware"}.\n\n` +
+    `Why this happens:\n` +
+    migrationReason +
+    `- The file exists but doesn't export a function.\n` +
+    `- The export is not a function (e.g., an object or constant).\n` +
+    `- There's a syntax error preventing the export from being recognized.\n\n` +
+    `To fix it:\n` +
+    `- Ensure this file has either a default or "${expectedExport}" function export.\n\n` +
+    `Learn more: https://nextjs.org/docs/messages/middleware-to-proxy`
+  );
 }
 
 export function createMiddlewareMissingExportError(filePath: string | undefined, isProxy: boolean) {
   const expectedExport = middlewareExpectedExport(isProxy);
   const displayPath = filePath ? middlewareDisplayPath(filePath) : undefined;
   const resolvedPath = displayPath ? ` "${displayPath}"` : "";
-  const migrationReason = isProxy
-    ? "- You are migrating from `middleware` to `proxy`, but haven't updated the exported function.\n"
-    : "";
   return new Error(
     `The file${resolvedPath} must export a function, either as a default export or as a named "${expectedExport}" export.\n` +
-      `This function is what Next.js runs for every request handled by this ${isProxy ? "proxy (previously called middleware)" : "middleware"}.\n\n` +
-      `Why this happens:\n` +
-      migrationReason +
-      `- The file exists but doesn't export a function.\n` +
-      `- The export is not a function (e.g., an object or constant).\n` +
-      `- There's a syntax error preventing the export from being recognized.\n\n` +
-      `To fix it:\n` +
-      `- Ensure this file has either a default or "${expectedExport}" function export.\n\n` +
-      `Learn more: https://nextjs.org/docs/messages/middleware-to-proxy`,
+      middlewareMissingExportDescription(isProxy),
+  );
+}
+
+/**
+ * The missing-export error `next build` reports. Turbopack, the default
+ * bundler, raises it as a build issue (`MiddlewareMissingExportIssue` in
+ * crates/next-core/src/middleware.rs) printed as the file, then the severity
+ * and title, then the description. Dev and runtime keep the
+ * get-page-static-info.ts wording above, which Next uses there.
+ */
+export function createMiddlewareMissingExportBuildError(filePath: string, isProxy: boolean) {
+  return new Error(
+    `${middlewareDisplayPath(filePath)}\n` +
+      `Error: ${isProxy ? "Proxy" : "Middleware"} is missing expected function export name\n` +
+      middlewareMissingExportDescription(isProxy),
   );
 }
 
@@ -337,6 +376,7 @@ function createNextRequest(
   hadBasePath?: boolean,
   requestBodyAlreadyIsolated = false,
   skipTrailingSlashRedirect = false,
+  presentDataUrlAsPage = false,
 ): NextRequest {
   // Middleware gets an isolated body branch; downstream routing keeps owning
   // the original request body.
@@ -350,22 +390,34 @@ function createNextRequest(
   // ("absolute path") requests stay unprefixed so middleware observes
   // nextUrl.basePath === "" (Next.js getNextPathnameInfo semantics).
   const requestPathname = url.pathname;
-  const mwPathname =
+  let mwPathname =
     basePath && hadBasePath && !hasBasePath(requestPathname, basePath)
       ? addBasePathToPathname(requestPathname, basePath)
       : requestPathname;
+  if (presentDataUrlAsPage) {
+    const inBasePath = !!basePath && hasBasePath(mwPathname, basePath);
+    const pagePathname = nextUrlDataPagePathname(
+      inBasePath ? stripBasePath(mwPathname, basePath) : mwPathname,
+    );
+    if (pagePathname !== null) {
+      mwPathname = inBasePath ? addBasePathToPathname(pagePathname, basePath) : pagePathname;
+    }
+  }
   if (mwPathname !== url.pathname || url.href !== request.url) {
     const mwUrl = new URL(url);
     mwUrl.pathname = mwPathname;
     mwRequest = new Request(mwUrl, mwRequest);
   }
 
-  const hasNextConfig = basePath || i18nConfig || trailingSlash || skipTrailingSlashRedirect;
+  // Next.js derives trailingSlash from the request pathname, and a data URL
+  // never ends in a slash, so its page path is presented without one.
+  const formatTrailingSlash = presentDataUrlAsPage ? false : trailingSlash;
+  const hasNextConfig = basePath || i18nConfig || formatTrailingSlash || skipTrailingSlashRedirect;
   const nextConfig = hasNextConfig
     ? {
         basePath: basePath ?? "",
         i18n: i18nConfig ?? undefined,
-        trailingSlash: trailingSlash ?? undefined,
+        trailingSlash: formatTrailingSlash ?? undefined,
         skipTrailingSlashRedirect,
       }
     : undefined;
@@ -580,7 +632,7 @@ async function executeMiddlewareModule(
       matchesMiddleware(
         candidate,
         matcher,
-        options.request,
+        options.matcherRequest ?? options.request,
         options.i18nConfig,
         requestedLocaleContext,
       ),
@@ -608,6 +660,7 @@ async function executeMiddlewareModule(
     hadBasePath,
     options.requestBodyAlreadyIsolated,
     options.skipTrailingSlashRedirect,
+    isStaleDataRequest && !options.skipProxyUrlNormalize,
   );
   if (options.isDataRequest) {
     Object.defineProperty(nextRequest, "__isData", {
@@ -616,24 +669,25 @@ async function executeMiddlewareModule(
     });
   }
   const fetchEvent = new NextFetchEvent({ page: removeTrailingSlash(matchPathname) });
+  // On Node a TRACE request carries a stand-in method; trace the real one.
+  const tracedMethod = fromFetchRequestMethod(options.request.method);
 
   let response: Response | undefined | void;
   try {
-    response = await frameworkTracer.runWithDetachedContext(() =>
-      frameworkTracer.withPropagatedContext(options.request.headers, () =>
-        frameworkTracer.trace(
-          {
-            attributes: {
-              "http.method": options.request.method,
-              "http.target": nextRequest.nextUrl.pathname,
-            },
-            name: `middleware ${options.request.method}`,
-            type: "Middleware.execute",
-          },
-          () => middlewareFn(nextRequest, fetchEvent),
+    // Middleware runs beside the render in one trace, as Next.js's adapter
+    // does (server/web/adapter.ts): see middleware-tracing.ts.
+    const { result, trace } = await traceMiddlewareExecution({
+      // headers() inside middleware is a live view of the NextRequest it
+      // receives, as in Next.js, so its writes to request.headers show up.
+      execute: () =>
+        runWithMiddlewareRequestHeaders(nextRequest.headers, () =>
+          middlewareFn(nextRequest, fetchEvent),
         ),
-      ),
-    );
+      method: tracedMethod,
+      request: options.request,
+      target: nextRequest.nextUrl.pathname,
+    });
+    response = forwardMiddlewareTraceContext(result, trace);
   } catch (e) {
     const isDevelopmentNavigationSignal =
       process.env.NODE_ENV !== "production" && isValidNavigationSignalError(e);
@@ -775,11 +829,15 @@ async function executeMiddlewareModule(
         // but callers (pages pipeline, App Router handler) always operate on
         // basePath-stripped paths. This mirrors the Next.js behavior where the
         // rewrite target is normalized via getNextPathnameInfo before routing.
-        rewriteHadBasePath =
-          !options.basePath || hasBasePath(rewriteParsed.pathname, options.basePath);
+        //
+        // Routed like a request to it, whose unreserved escapes are decoded
+        // at the request boundary, so a rewrite to `/%64ocs/%61bout` is
+        // `/docs/about`, basePath included.
+        const canonicalPathname = canonicalizeLocalDestination(rewriteParsed.pathname);
+        rewriteHadBasePath = !options.basePath || hasBasePath(canonicalPathname, options.basePath);
         const rewritePathname = options.basePath
-          ? stripBasePath(rewriteParsed.pathname, options.basePath)
-          : rewriteParsed.pathname;
+          ? stripBasePath(canonicalPathname, options.basePath)
+          : canonicalPathname;
         rewritePath = rewritePathname + rewriteParsed.search;
       } else {
         // External rewrites are proxied as-is; don't smuggle local query params

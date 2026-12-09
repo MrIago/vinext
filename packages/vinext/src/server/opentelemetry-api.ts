@@ -5,14 +5,14 @@
  * installed alongside vinext itself.
  */
 
-type OpenTelemetryContext = {
+export type OpenTelemetryContext = {
   deleteValue(key: symbol): OpenTelemetryContext;
   getValue(key: symbol): unknown;
   setValue(key: symbol, value: unknown): OpenTelemetryContext;
 };
 
 export type OpenTelemetrySpan = {
-  end(): void;
+  end(endTime?: number): void;
   isRecording(): boolean;
   recordException(error: unknown): void;
   setAttribute(key: string, value: OpenTelemetryAttributeValue): void;
@@ -21,16 +21,23 @@ export type OpenTelemetrySpan = {
   updateName(name: string): void;
 };
 
+type OpenTelemetrySpanOptions = {
+  attributes: Record<string, OpenTelemetryAttributeValue>;
+  kind?: number;
+  startTime?: number;
+};
+
 export type OpenTelemetryTracer = {
   startActiveSpan<T>(
     name: string,
-    options: {
-      attributes: Record<string, OpenTelemetryAttributeValue>;
-      kind?: number;
-    },
+    options: OpenTelemetrySpanOptions,
     callback: (span: OpenTelemetrySpan) => T,
   ): T;
-  startSpan(...args: unknown[]): OpenTelemetrySpan;
+  startSpan(
+    name: string,
+    options: OpenTelemetrySpanOptions,
+    context?: OpenTelemetryContext,
+  ): OpenTelemetrySpan;
 };
 
 type OpenTelemetryTracerProvider = {
@@ -47,6 +54,10 @@ type OpenTelemetryAttributeValue =
   | readonly number[]
   | readonly boolean[];
 
+type OpenTelemetryCarrierSetter = {
+  set(carrier: Record<string, string>, key: string, value: string): void;
+};
+
 export type OpenTelemetryApi = {
   context: {
     active(): OpenTelemetryContext;
@@ -61,12 +72,18 @@ export type OpenTelemetryApi = {
         keys(carrier: Headers): string[];
       },
     ): OpenTelemetryContext;
+    inject(
+      context: OpenTelemetryContext,
+      carrier: Record<string, string>,
+      setter: OpenTelemetryCarrierSetter,
+    ): void;
   };
   trace: {
     getSpan(context: OpenTelemetryContext): OpenTelemetrySpan | undefined;
     getSpanContext(context: OpenTelemetryContext): unknown;
     getTracer(name: string, version?: string): OpenTelemetryTracer;
     getTracerProvider(): OpenTelemetryTracerProvider;
+    setSpan(context: OpenTelemetryContext, span: OpenTelemetrySpan): OpenTelemetryContext;
   };
 };
 
@@ -113,6 +130,11 @@ type OpenTelemetryRegistry = {
         keys(carrier: Headers): string[];
       },
     ): OpenTelemetryContext;
+    inject?(
+      context: OpenTelemetryContext,
+      carrier: Record<string, string>,
+      setter: OpenTelemetryCarrierSetter,
+    ): void;
   };
   trace?: {
     getDelegate?: () => unknown;
@@ -137,6 +159,8 @@ function apiFromRegistry(value: unknown): OpenTelemetryApi | undefined {
     propagation: {
       extract: (context, carrier, getter) =>
         registry.propagation?.extract(context, carrier, getter) ?? context,
+      inject: (context, carrier, setter) =>
+        registry.propagation?.inject?.(context, carrier, setter),
     },
     trace: {
       getSpan: (context) =>
@@ -147,6 +171,7 @@ function apiFromRegistry(value: unknown): OpenTelemetryApi | undefined {
       },
       getTracer: (name, version) => provider.getTracer(name, version),
       getTracerProvider: () => provider,
+      setSpan: (context, span) => context.setValue(OPEN_TELEMETRY_SPAN_SYMBOL, span),
     },
   };
 }

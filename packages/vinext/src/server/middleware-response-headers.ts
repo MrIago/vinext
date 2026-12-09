@@ -1,4 +1,8 @@
-import { VINEXT_ROUTE_MISS_HEADER, VINEXT_SPECIAL_ERROR_STATUS_HEADER } from "./headers.js";
+import {
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+  VINEXT_ROUTE_MISS_HEADER,
+  VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+} from "./headers.js";
 
 const ADDITIVE_RESPONSE_HEADER_NAMES = new Set(["set-cookie", "vary"]);
 
@@ -50,7 +54,8 @@ export function mergeMiddlewareResponseHeaders(
     // vinext's own markers, which middleware can't forge.
     if (
       lowerName === VINEXT_SPECIAL_ERROR_STATUS_HEADER ||
-      lowerName === VINEXT_ROUTE_MISS_HEADER
+      lowerName === VINEXT_ROUTE_MISS_HEADER ||
+      lowerName === VINEXT_PRERENDER_RENDER_ERROR_HEADER
     ) {
       continue;
     }
@@ -72,6 +77,25 @@ export function mergeMiddlewareResponseHeaders(
 
     target.set(key, value);
   }
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * The status of a route's response once middleware's status is applied.
+ * Next.js sets middleware's status before the route runs, and a redirect the
+ * route raises (redirect(), permanentRedirect(), a redirect Response) sets its
+ * own status afterwards, so a redirect keeps its status.
+ */
+export function resolveMiddlewareResponseStatus(
+  response: Response,
+  middlewareStatus: number | null,
+): number {
+  if (middlewareStatus == null) return response.status;
+  if (REDIRECT_STATUSES.has(response.status) && response.headers.has("location")) {
+    return response.status;
+  }
+  return middlewareStatus;
 }
 
 // Next.js send-response.ts appends a response's own values for these after the

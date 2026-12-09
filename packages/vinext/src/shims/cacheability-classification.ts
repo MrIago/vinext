@@ -8,14 +8,20 @@ export type RouteCacheabilityOutcome = {
   classificationFailure?: boolean;
   dynamicUsage?: boolean;
   reason?: string;
+  /**
+   * App pages: the render reported an error, which Next.js answers as a failed
+   * prerender, with a 500 it never stores.
+   */
+  renderError?: true;
   /** App pages: the render proved it left searchParams unread, so its response holds for every query. */
   searchParamsUnread?: true;
   /** A transient classification failure that may succeed on another bounded attempt. */
   retryable?: true;
   /**
-   * App page RSC: the status and headers that replace the streamed 200 of a
-   * render whose special error rejected its document's shell, once the
-   * response is complete.
+   * App pages: the status and headers that replace the streamed 200 of a
+   * render that ended in a special error, once the response is complete. An
+   * RSC render's rejected its document's shell. A document's was caught by a
+   * Suspense boundary, which sets a static render's status.
    */
   status?: number;
   headers?: Readonly<Record<string, string>>;
@@ -35,13 +41,23 @@ export type RouteCacheabilityState = {
   /** Optional admission budget override used by focused runtime tests. */
   captureBudget?: { maxBytes: number; reservedBytes: number };
   captureDeadlineAt: number;
+  /** Whether this request renders with Next.js Cache Components semantics. */
+  cacheComponents?: boolean;
   complete?: (outcome: RouteCacheabilityOutcome) => void;
+  /** The request headers Next.js's `fresh` reads to answer a page with a 304. */
+  conditionalRequest?: { cacheControl?: string; ifModifiedSince?: string; ifNoneMatch?: string };
   completion?: Promise<RouteCacheabilityOutcome>;
   /** Canonical framework tags most recently handed to the active CDN adapter. */
   cdnCacheTags?: readonly string[];
   /** Private marker surrounding this render's injected client trace metadata. */
   clientTraceMetadataMarker?: string;
   completedResponseBody?: boolean;
+  /**
+   * Whether the request stage drops the query from a dispatch it gives the
+   * `static-candidate` state: a shared response-stage dispatch without a
+   * next.config cache policy, which keeps the full URL.
+   */
+  dropsStaticCandidateQuery?: boolean;
   /** Whether admission must translate a completed response through the active adapter. */
   applyCompletedResponsePolicy?: boolean;
   /** Core- or adapter-owned cache policy headers set by next.config, by lowercased name. */
@@ -117,6 +133,17 @@ export function beginRouteCacheability(
     state.preserveResponseCachePolicy = false;
   }
   return true;
+}
+
+/** Record the route runtime's Cache Components mode for late admission checks. */
+export function setRouteCacheabilityCacheComponents(enabled: boolean): void {
+  const state = readRouteCacheabilityState();
+  if (state) state.cacheComponents = enabled;
+}
+
+/** Whether the active cacheability evaluation uses Cache Components semantics. */
+export function isRouteCacheabilityCacheComponentsEnabled(): boolean {
+  return readRouteCacheabilityState()?.cacheComponents === true;
 }
 
 /** Forget the route a dispatch began classifying when routing resumes after rejecting it. */

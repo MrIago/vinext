@@ -205,6 +205,32 @@ describe("framework tracer", () => {
     expect(spans[0]?.attributes).not.toHaveProperty("error.type");
   });
 
+  it("starts a root-only span only in integrations where it is a root", () => {
+    const workers: RecordedSpan[] = [];
+    const otel: RecordedSpan[] = [];
+    const tracer = createFrameworkTracer([
+      // Workers tracing: no context API, so it never has a root-only span.
+      recordingIntegration(workers),
+      { ...recordingIntegration(otel), hasActiveSpanContext: () => false, isEnabled: () => true },
+    ]);
+
+    tracer.trace({ type: "BaseServer.handleRequest" }, () =>
+      tracer.trace({ rootOnly: true, type: "Next.request" }, () =>
+        tracer.trace({ type: "Middleware.execute" }, () => {}),
+      ),
+    );
+
+    expect(workers.map(({ name, parent }) => [name, parent])).toEqual([
+      ["BaseServer.handleRequest", undefined],
+      ["Middleware.execute", "BaseServer.handleRequest"],
+    ]);
+    expect(otel.map(({ name }) => name)).toEqual([
+      "BaseServer.handleRequest",
+      "Next.request",
+      "Middleware.execute",
+    ]);
+  });
+
   it("runs normally without integrations", async () => {
     const tracer = createFrameworkTracer([]);
     expect(tracer.trace({ type: "sync" }, () => "ok")).toBe("ok");
@@ -305,6 +331,59 @@ describe("OpenTelemetry integration", () => {
         ended: true,
         name: "fetch https://example.com",
       }),
+    ]);
+  });
+
+  it("passes backdated start and end times to the registered provider", () => {
+    const requireFromSentry = createRequire(import.meta.resolve("@sentry/nextjs/package.json"));
+    const api = requireFromSentry("@opentelemetry/api") as {
+      trace: {
+        disable(): void;
+        setGlobalTracerProvider(provider: unknown): boolean;
+      };
+    };
+    const timings: Array<{ endTime?: number; startTime?: number }> = [];
+    api.trace.disable();
+    api.trace.setGlobalTracerProvider({
+      getTracer: () => ({
+        startActiveSpan<T>(
+          _name: string,
+          options: { startTime?: number },
+          callback: (span: unknown) => T,
+        ): T {
+          const timing: { endTime?: number; startTime?: number } = {
+            startTime: options.startTime,
+          };
+          timings.push(timing);
+          return callback({
+            end: (endTime?: number) => {
+              timing.endTime = endTime;
+            },
+            isRecording: () => true,
+            recordException() {},
+            setAttribute() {},
+            setStatus() {},
+            spanContext: () => ({}),
+            updateName() {},
+          });
+        },
+      }),
+    });
+
+    try {
+      const tracer = createFrameworkTracer([openTelemetryTracingIntegration]);
+      tracer.trace(
+        { endTime: 2_000, startTime: 1_000, type: "Instrumentation.register" },
+        () => {},
+      );
+      tracer.trace({ type: "AppRender.fetch" }, () => {});
+    } finally {
+      api.trace.disable();
+    }
+
+    expect(timings).toEqual([
+      { startTime: 1_000, endTime: 2_000 },
+      { startTime: undefined, endTime: undefined },
     ]);
   });
 

@@ -4,7 +4,13 @@
  * Used by hand-written example worker entries and by the generated Pages
  * Router worker entry through "vinext/server/worker-utils".
  */
+import {
+  isMiddlewareSetCookieHeader,
+  responseWithoutMiddlewareSetCookie,
+} from "../utils/protocol-headers.js";
+import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
 import { notFoundStaticAssetResponse } from "./http-error-responses.js";
+import { resolveMiddlewareResponseStatus } from "./middleware-response-headers.js";
 import { readStaticFileSignal, readStaticFileSignalRequestHeaders } from "./static-file-signal.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 
@@ -27,6 +33,13 @@ function isVinextStreamedHtmlResponse(response: Response): boolean {
 
 function isContentLengthHeader(name: string): boolean {
   return name.toLowerCase() === "content-length";
+}
+
+function isClientHiddenMergeHeader(name: string): boolean {
+  // `x-middleware-set-cookie` stays on staged headers so this render can read
+  // middleware's cookies and skip a shared cache entry. It is not a response
+  // header. Content-Length from the staged message does not describe this body.
+  return isContentLengthHeader(name) || isMiddlewareSetCookieHeader(name);
 }
 
 function cancelResponseBody(response: Response): void {
@@ -55,7 +68,13 @@ function buildHeaderRecord(
   const omitted = new Set(omitNames.map((name) => name.toLowerCase()));
   const headers: Record<string, string | string[]> = {};
   response.headers.forEach((value, key) => {
-    if (omitted.has(key.toLowerCase()) || key === "set-cookie") return;
+    if (
+      omitted.has(key.toLowerCase()) ||
+      key === "set-cookie" ||
+      isMiddlewareSetCookieHeader(key)
+    ) {
+      return;
+    }
     headers[key] = value;
   });
   const cookies = response.headers.getSetCookie?.() ?? [];
@@ -71,11 +90,14 @@ export function mergeHeaders(
   // A Workers WebSocket upgrade cannot be rebuilt with merged headers.
   if (isWebSocketUpgradeResponse(response)) return response;
   // As in Next.js, which sets a 304 after middleware's status, a 304 answers
-  // the request's own validator.
-  const status = response.status === 304 ? 304 : (statusOverride ?? response.status);
+  // the request's own validator, and a redirect keeps its own status.
+  const status =
+    response.status === 304
+      ? 304
+      : resolveMiddlewareResponseStatus(response, statusOverride ?? null);
   const merged = new Headers();
   for (const [k, v] of Object.entries(extraHeaders)) {
-    if (isContentLengthHeader(k)) continue;
+    if (isClientHiddenMergeHeader(k)) continue;
     if (Array.isArray(v)) {
       for (const item of v) merged.append(k, item);
     } else {
@@ -83,7 +105,7 @@ export function mergeHeaders(
     }
   }
   response.headers.forEach((v, k) => {
-    if (k === "set-cookie") return;
+    if (k === "set-cookie" || isMiddlewareSetCookieHeader(k)) return;
     merged.set(k, v);
   });
   const responseCookies = response.headers.getSetCookie?.() ?? [];
@@ -94,12 +116,15 @@ export function mergeHeaders(
     isVinextStreamedHtmlResponse(response) && merged.has("content-length");
 
   if (
-    !Object.keys(extraHeaders).some((key) => !isContentLengthHeader(key)) &&
+    !Object.keys(extraHeaders).some((key) => !isClientHiddenMergeHeader(key)) &&
     statusOverride === undefined &&
     !shouldDropBody &&
     !shouldStripStreamLength
   ) {
-    return response;
+    return preserveFullyBufferedBodyMetadata(
+      response,
+      responseWithoutMiddlewareSetCookie(response),
+    );
   }
 
   if (shouldDropBody) {
@@ -119,11 +144,15 @@ export function mergeHeaders(
     merged.delete("content-length");
   }
 
-  return new Response(response.body, {
-    status,
-    statusText: status === response.status ? response.statusText : undefined,
-    headers: merged,
-  });
+  // The body is the same, so it keeps its fully buffered marker.
+  return preserveFullyBufferedBodyMetadata(
+    response,
+    new Response(response.body, {
+      status,
+      statusText: status === response.status ? response.statusText : undefined,
+      headers: merged,
+    }),
+  );
 }
 
 /**
@@ -157,15 +186,9 @@ export async function resolveStaticAssetSignal(
     fetchAsset(path: string, requestHeaders: Headers | null): Promise<Response>;
   },
 ): Promise<Response | null> {
-  const signal = readStaticFileSignal(signalResponse);
-  if (!signal) return null;
-
-  let assetPath = "/";
-  try {
-    assetPath = decodeURIComponent(signal);
-  } catch {
-    assetPath = signal;
-  }
+  // The signal is the file's URL pathname, which the asset fetch sends as is.
+  const assetPath = readStaticFileSignal(signalResponse);
+  if (!assetPath) return null;
 
   const extraHeaders = buildHeaderRecord(signalResponse, [
     "content-encoding",
@@ -190,20 +213,17 @@ export async function resolveStaticAssetSignal(
 
 /**
  * Retarget a Worker asset request without dropping its conditional/range
- * fields. `headers` replaces the source request's headers with middleware's
- * overrides, so a removed `Range` or replaced validator reaches the asset fetch.
+ * fields. `assetPath` is a URL pathname, which the asset server decodes once
+ * to the file's name. `headers` replaces the source request's headers with
+ * middleware's overrides, so a removed `Range` or replaced validator reaches
+ * the asset fetch.
  */
 export function createStaticAssetRequest(
   assetPath: string,
   sourceRequest: Request,
   headers: Headers | null = null,
 ): Request {
-  // A `?` or `#` in a public file's name would otherwise start the query or
-  // fragment.
-  const assetUrl = new URL(
-    assetPath.replace(/[?#]/g, (character) => encodeURIComponent(character)),
-    sourceRequest.url,
-  );
+  const assetUrl = new URL(assetPath, sourceRequest.url);
   if (sourceRequest.method === "GET" || sourceRequest.method === "HEAD") {
     return headers
       ? new Request(new Request(assetUrl, sourceRequest), { headers })

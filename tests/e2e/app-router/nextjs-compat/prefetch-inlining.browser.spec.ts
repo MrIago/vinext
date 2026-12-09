@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { test as base, expect } from "../../fixtures";
+import { linkFixtureNodeModules } from "../../helpers";
 
 const HasRuntimePrefetch = 0b00001;
 const ParentInlinedIntoSelf = 0b100000;
@@ -41,21 +42,6 @@ async function closeServer(server: Server): Promise<void> {
   server.closeIdleConnections();
   server.closeAllConnections();
   await closed;
-}
-
-async function linkFixtureNodeModules(fixtureRoot: string): Promise<void> {
-  const sourceNodeModules = path.resolve(process.cwd(), "tests/fixtures/app-basic/node_modules");
-  const targetNodeModules = path.join(fixtureRoot, "node_modules");
-
-  await fs.mkdir(targetNodeModules, { recursive: true });
-  for (const entry of await fs.readdir(sourceNodeModules, { withFileTypes: true })) {
-    if (entry.name === ".vite" || entry.name === ".vite-temp") continue;
-    await fs.symlink(
-      path.join(sourceNodeModules, entry.name),
-      path.join(targetNodeModules, entry.name),
-      entry.isDirectory() ? "junction" : "file",
-    );
-  }
 }
 
 async function preparePrefetchInliningFixture(): Promise<string> {
@@ -331,5 +317,73 @@ test.describe("App Router segment-cache prefetch inlining", () => {
     expect(firstDynamicSegment?.name).toBe("slug");
     expect(firstDynamicSegment?.param).toEqual({ key: null, siblings: null, type: "d" });
     expect(renderInliningTree(secondDynamic.tree)).toBe(renderInliningTree(firstDynamic.tree));
+
+    const shippedRsc = await fs.readFile(
+      path.join(
+        prefetchInliningApp.fixtureRoot,
+        "dist",
+        "server",
+        "prerendered-routes",
+        "test-small-chain.rsc",
+      ),
+      "utf8",
+    );
+    expect(shippedRsc).not.toContain("__vinextPrefetchHead");
+  });
+
+  // Ported from Next.js prefetch-inlining.test.ts ("instant false
+  // passthrough"): a layout with `prefetch = 'force-disabled'` is a
+  // transparent pass-through, so its static parents inline through it into
+  // the static child below, and its own dynamic content is in no prefetch
+  // response.
+  test("inlines static parents through a prefetch-disabled layout", async ({
+    prefetchInliningApp,
+  }) => {
+    const pathname = "/test-instant-false-passthrough/inner";
+    const data = await fetchRouteTreePrefetch(
+      prefetchInliningApp.baseUrl,
+      pathname,
+      prefetchInliningApp.buildId,
+    );
+    expect(renderInliningTree(data.tree)).toBe(
+      [
+        "inlined root",
+        'dynamic `-- "test-instant-false-passthrough"',
+        'inlined     `-- "inner"',
+        'outlined         `-- "__PAGE__" (+metadata)',
+      ].join("\n"),
+    );
+
+    // The page's response carries the chain inlined into it: the root and
+    // the inner layout, never the disabled layout's content.
+    const response = await fetch(`${prefetchInliningApp.baseUrl}${pathname}`, {
+      headers: {
+        RSC: "1",
+        "Next-Router-Prefetch": "1",
+        "Next-Router-Segment-Prefetch": "/test-instant-false-passthrough/inner/__PAGE__",
+      },
+    });
+    const body = await response.text();
+    expect(body).toContain("page-instant-false-passthrough");
+    expect(body).not.toContain("layout-instant-false-passthrough");
+  });
+
+  // Ported from Next.js prefetch-inlining.test.ts ("instant false at root"):
+  // the route has no build tree, so the runtime policy under Cache Components
+  // marks every segment unprefetchable and the client prefetches no segment
+  // data.
+  test("treats every segment as unprefetchable when a disabled root layout leaves no build tree", async ({
+    prefetchInliningApp,
+  }) => {
+    const data = await fetchRouteTreePrefetch(
+      prefetchInliningApp.baseUrl,
+      "/test-instant-false-root",
+      prefetchInliningApp.buildId,
+    );
+    expect(renderInliningTree(data.tree)).toBe(
+      ["dynamic root", 'dynamic `-- "test-instant-false-root"', 'dynamic     `-- "__PAGE__"'].join(
+        "\n",
+      ),
+    );
   });
 });

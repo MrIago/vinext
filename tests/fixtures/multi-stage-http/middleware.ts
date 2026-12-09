@@ -1,6 +1,16 @@
 import { NextResponse, type NextRequest } from "next/server";
 
 export function middleware(request: NextRequest) {
+  // Middleware sets a status, then the route calls redirect(). The redirect's
+  // own 307 wins, as in Next.js.
+  if (request.nextUrl.pathname === "/status-redirect-page") {
+    return NextResponse.rewrite(new URL("/app-stage/status-redirect", request.url), {
+      status: 404,
+    });
+  }
+  if (request.nextUrl.pathname === "/status-redirect-route") {
+    return NextResponse.rewrite(new URL("/api/status-redirect", request.url), { status: 404 });
+  }
   const aliasMatch = request.nextUrl.pathname.match(/^\/alias-(.+)$/);
   const response = aliasMatch
     ? NextResponse.rewrite(new URL(`/${aliasMatch[1]}`, request.url))
@@ -29,6 +39,18 @@ export function middleware(request: NextRequest) {
     session
   ) {
     response.cookies.set("session", session.value, { path: "/", httpOnly: true, maxAge: 600 });
+  }
+  // The Node Pages API handler's own headers must replace these, and the edge
+  // handler's must follow them, as in Next.js.
+  if (
+    request.nextUrl.pathname === "/api/middleware-header-precedence" ||
+    request.nextUrl.pathname === "/api/middleware-header-precedence-edge"
+  ) {
+    response.headers.set("WWW-Authenticate", 'Basic realm="middleware"');
+    response.headers.set("Proxy-Authenticate", 'Basic realm="middleware"');
+    response.headers.set("Cache-Control", "private, max-age=7");
+    response.headers.set("x-header-precedence", "middleware");
+    response.cookies.set("middleware-cookie", "1", { path: "/" });
   }
   return response;
 }

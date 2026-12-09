@@ -1,6 +1,7 @@
 import { defineConfig, type Project } from "@playwright/test";
 
 const appRouterBrowserSpecificTests = "**/app-router/**/*.browser.spec.ts";
+const sentryFixture = "./tests/e2e/sentry-nextjs-16-static/fixture";
 const appRouterServer = {
   command: "npx vp dev --port 4174",
   cwd: "./tests/fixtures/app-basic",
@@ -26,16 +27,23 @@ const appRouterBfcacheServer = {
 // and runs only its own spec file. Preview binds IPv4 because the domain specs
 // map their hostnames to 127.0.0.1.
 function cloudflareNextIntlProject(useCase: string, port: number) {
+  // Vite previews share a project lock and a single Wrangler deployment file.
+  // Serve each build from its own Worker config and keep its local state separate.
+  const outputRoot = useCase === "main" ? "dist" : `.vinext/${useCase}`;
   return {
     testDir: "./tests/e2e",
     testMatch: [`**/cloudflare-next-intl/${useCase}.spec.ts`],
     use: { baseURL: `http://localhost:${port}` },
     server: {
-      command: `NEXT_PUBLIC_USE_CASE=${useCase} npx vp build && NEXT_PUBLIC_USE_CASE=${useCase} npx vp preview --host 127.0.0.1 --port ${port}`,
+      command: [
+        "npx vp build",
+        `npx wrangler dev --config ${outputRoot}/server/wrangler.json --persist-to .wrangler/state/${useCase} --ip 127.0.0.1 --port ${port} --inspector-port 0`,
+      ].join(" && "),
       cwd: "./tests/fixtures/cf-next-intl",
       port,
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
+      env: { NEXT_PUBLIC_USE_CASE: useCase },
     },
   };
 }
@@ -48,8 +56,9 @@ function cloudflareNextIntlProject(useCase: string, port: number) {
  * When PLAYWRIGHT_PROJECT is set
  * (e.g. in CI matrix jobs), only that project and its server are configured,
  * so each CI runner only starts the one server it needs.
- * Specs matched by isolatedTestMatch run in a separate `<name>-isolated`
- * project after the rest of the project finishes, whether it passed or not.
+ * Specs matched by isolatedTestMatch run one at a time in a separate
+ * `<name>-isolated` project after the rest of the project finishes, whether it
+ * passed or not.
  */
 const projectServers = {
   "pages-router": {
@@ -66,19 +75,39 @@ const projectServers = {
       reuseExistingServer: !process.env.CI,
       timeout: 30_000,
     },
+    // The i18n specs share this server, as vinext refuses a second dev server in one directory.
+    additionalServers: [
+      {
+        command:
+          "node --no-warnings ../../e2e/link-node-modules.mts ../pages-basic/node_modules && npx vp dev --port 4224",
+        cwd: "./tests/fixtures/pages-i18n-public-rewrite",
+        port: 4224,
+        reuseExistingServer: !process.env.CI,
+        timeout: 30_000,
+      },
+    ],
   },
   "app-router": {
     testDir: "./tests/e2e",
     testMatch: ["**/app-router/**/*.spec.ts", "**/og-image.spec.ts"],
     // Each write to a server component broadcasts rsc:update, and every open
     // page refetches its route, so this spec must not run alongside others.
-    isolatedTestMatch: ["**/app-router/hmr-suspense-scroll.spec.ts"],
+    // The view transition types spec records every view transition its page
+    // starts, so a refetch triggered by another spec's write adds an untyped
+    // one and fails it.
+    isolatedTestMatch: [
+      "**/app-router/hmr-suspense-scroll.spec.ts",
+      "**/app-router/interception-rebuild.spec.ts",
+      "**/app-router/view-transition-types.spec.ts",
+    ],
     testIgnore: [
       appRouterBrowserSpecificTests,
       "**/app-router/nextjs-compat/client-cache.spec.ts",
       "**/app-router/nextjs-compat/prefetch-redirect.spec.ts",
       "**/app-router/nextjs-compat/route-handler-draft-cache.spec.ts",
       "**/app-router/nextjs-compat/segment-cache-client-params.spec.ts",
+      "**/app-router/nextjs-compat/segment-cache-revalidation.spec.ts",
+      "**/app-router/nextjs-compat/streaming-head-insertion.spec.ts",
       "**/app-router/isr.spec.ts",
     ],
     use: { baseURL: "http://localhost:4174" },
@@ -91,9 +120,12 @@ const projectServers = {
       "app-router/isr.spec.ts",
       "app-router/metadata-react-cache.spec.ts",
       "app-router-prod/action-error-sanitization.spec.ts",
+      "app-router-prod/ancestor-loading-prefetch.spec.ts",
+      "app-router-prod/loading-shell-remount.spec.ts",
       "app-router-prod/special-error-navigation.spec.ts",
       "app-router-prod/rsc-compatibility-id.spec.ts",
       "app-router-prod/action-compatibility-skew.spec.ts",
+      "app-router-prod/action-click-reload.spec.ts",
       "app-router-prod/static-hydration.spec.ts",
       "app-router-prod/use-cache.spec.ts",
       "app-router-prod/public-file-encoding.spec.ts",
@@ -103,7 +135,9 @@ const projectServers = {
       "app-router-prod/image-get-image-props.spec.ts",
       "app-router-prod/image-default-qualities.spec.ts",
       "app-router-prod/image-config-chunk.spec.ts",
+      "app-router/nextjs-compat/image-lcp.spec.ts",
       "app-router-prod/pages-navigation-chunk.spec.ts",
+      "app-router-prod/pages-prefetch-as-app-route.spec.ts",
       "app-router-prod/pages-res-revalidate.spec.ts",
       "app-router-prod/client-reference-groups.spec.ts",
       "app-router-prod/route-manifest-chunk.spec.ts",
@@ -125,8 +159,12 @@ const projectServers = {
       "app-router/font-navigation.spec.ts",
       "app-router/preload-rejection.spec.ts",
       "app-router/external-rewrite-host-capture.spec.ts",
+      "app-router/external-redirect-host-capture.spec.ts",
       "app-router/tsconfig-exact-path.spec.ts",
+      "app-router/optimize-imports-resolution.spec.ts",
       "app-router/nextjs-compat/segment-cache-dynamic-params.spec.ts",
+      "app-router/instrumentation-client-inject.spec.ts",
+      "app-router/instrumentation-client-transition-events.spec.ts",
     ],
     use: { baseURL: "http://localhost:4198" },
     server: {
@@ -145,6 +183,8 @@ const projectServers = {
       "prefetch-redirect.spec.ts",
       "route-handler-draft-cache.spec.ts",
       "segment-cache-client-params.spec.ts",
+      "segment-cache-revalidation.spec.ts",
+      "streaming-head-insertion.spec.ts",
     ],
     use: { baseURL: "http://localhost:4191" },
     server: {
@@ -190,6 +230,35 @@ const projectServers = {
       timeout: 120_000,
     },
   },
+  // Cache Components shells resumed in production: the shell is sent as
+  // stored and only its holes render.
+  "app-router-ppr-resume": {
+    testDir: "./tests/e2e/app-router-ppr-resume",
+    use: { baseURL: "http://127.0.0.1:4205" },
+    server: {
+      command:
+        "npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && PORT=4205 node ../../../packages/vinext/dist/cli.js start --port 4205 --hostname 127.0.0.1",
+      cwd: "./tests/fixtures/app-ppr-resume",
+      port: 4205,
+      reuseExistingServer: false,
+      timeout: 60_000,
+    },
+  },
+  // experimental.useOffline against a production build, where Links prefetch.
+  // Its own fixture: with the flag on, a failed RSC fetch waits for the network
+  // instead of falling back to a document load, which other specs rely on.
+  "app-router-use-offline": {
+    testDir: "./tests/e2e/app-router-use-offline",
+    use: { baseURL: "http://localhost:4319" },
+    server: {
+      command:
+        "npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && node ../../../packages/vinext/dist/cli.js start --port 4319",
+      cwd: "./tests/fixtures/app-use-offline",
+      port: 4319,
+      reuseExistingServer: !process.env.CI,
+      timeout: 120_000,
+    },
+  },
   "catch-error": {
     testDir: "./tests/e2e/catch-error",
     use: { baseURL: "http://localhost:4185" },
@@ -210,11 +279,12 @@ const projectServers = {
     ],
     use: { baseURL: "http://localhost:4177" },
     server: {
-      command: "VINEXT_E2E_REVALIDATION_PROXY=1 npx vp build && npx wrangler dev --port 4177",
+      command: "npx vp build && npx wrangler dev --port 4177",
       cwd: "./examples/pages-router-cloudflare",
       port: 4177,
       reuseExistingServer: !process.env.CI,
       timeout: 30_000,
+      env: { VINEXT_E2E_REVALIDATION_PROXY: "1" },
     },
   },
   "pages-router-prod": {
@@ -257,26 +327,32 @@ const projectServers = {
       : {
           // Build app-router-cloudflare with Vite, then serve with wrangler dev (miniflare)
           command:
-            "VINEXT_RESPONSE_STORE_E2E=1 npx vp build && npx wrangler dev --config dist/server/wrangler.json --port 4176",
+            "npx vp build && npx wrangler dev --config dist/server/wrangler.json --port 4176",
           cwd: "./examples/app-router-cloudflare",
           port: 4176,
           reuseExistingServer: !process.env.CI,
           timeout: 60_000,
+          env: { VINEXT_RESPONSE_STORE_E2E: "1" },
         },
   },
+  // The Worker posts Sentry envelopes to its own server through the DSN, and
+  // @sentry/nextjs stops waiting for them after 2s. On Windows, `localhost` is
+  // both ::1 and 127.0.0.1, the server listens on only one of them, and workerd
+  // takes 2s to fail on the other. So the Sentry projects listen on 127.0.0.1
+  // and use it in the DSN, and in baseURL so browser envelopes stay same-origin.
   "cloudflare-sentry-app": {
     testDir: "./tests/e2e",
     testMatch: ["**/cloudflare-sentry-app/**/*.spec.ts"],
-    use: { baseURL: "http://localhost:4193" },
+    use: { baseURL: "http://127.0.0.1:4193" },
     server: {
       // Exercise the built Worker through Miniflare without Wrangler's extra
       // development proxy, which can exit when a browser connection resets.
-      command:
-        "NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN=http://public@localhost:4193/1 npx vp build && npx vp preview --port 4193",
+      command: "npx vp build && npx vp preview --host 127.0.0.1 --port 4193",
       cwd: "./tests/fixtures/cf-sentry-app",
       port: 4193,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
+      env: { NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN: "http://public@127.0.0.1:4193/1" },
     },
   },
   "cloudflare-next-intl": cloudflareNextIntlProject("main", 4223),
@@ -308,40 +384,53 @@ const projectServers = {
       timeout: 120_000,
     },
   },
+  // 127.0.0.1 throughout, see cloudflare-sentry-app.
   "cloudflare-sentry-app-workers-cache": {
     testDir: "./tests/e2e",
     testMatch: ["**/cloudflare-sentry-app/**/*.spec.ts"],
     grep: /cached RSC payload|response start for an App Page cache hit|trace metadata from static HTML/,
-    use: { baseURL: "http://localhost:4210" },
+    use: { baseURL: "http://127.0.0.1:4210" },
     server: {
       command:
-        "VINEXT_SENTRY_CACHE=workers NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN=http://public@localhost:4210/1 npx vp build && npx wrangler dev --config .vinext/workers-cache/server/wrangler.json --port 4210",
+        "npx vp build && npx wrangler dev --config .vinext/workers-cache/server/wrangler.json --ip 127.0.0.1 --port 4210",
       cwd: "./tests/fixtures/cf-sentry-app",
       port: 4210,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
+      env: {
+        VINEXT_SENTRY_CACHE: "workers",
+        NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN: "http://public@127.0.0.1:4210/1",
+      },
     },
   },
+  // 127.0.0.1 throughout, see cloudflare-sentry-app.
   "cloudflare-sentry-pages": {
     testDir: "./tests/e2e",
     testMatch: ["**/cloudflare-sentry-pages/**/*.spec.ts"],
-    use: { baseURL: "http://localhost:4194" },
+    use: { baseURL: "http://127.0.0.1:4194" },
     server: {
-      command:
-        "NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN=http://public@localhost:4194/1 npx vp build && npx wrangler dev --port 4194",
+      command: "npx vp build && npx wrangler dev --ip 127.0.0.1 --port 4194",
       cwd: "./tests/fixtures/cf-sentry-pages",
       port: 4194,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
+      env: { NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN: "http://public@127.0.0.1:4194/1" },
     },
   },
   "sentry-nextjs-16-static": {
-    testDir: "./tests/e2e/sentry-nextjs-16-static/fixture/tests",
+    testDir: `${sentryFixture}/tests`,
     use: { baseURL: "http://localhost:3030" },
     server: {
-      command:
-        "test -e node_modules && npx vp run vinext#build && node ../../../../packages/vinext/dist/cli.js build && node ../../../../packages/vinext/dist/cli.js start --port 3030 --hostname ::",
-      cwd: "./tests/e2e/sentry-nextjs-16-static/fixture",
+      // The fixture pins TypeScript 5. Run npx at the workspace root so vp pack
+      // resolves the TypeScript 7 compiler it needs for declaration files.
+      command: [
+        `node -e "fs.accessSync('${sentryFixture}/node_modules')"`,
+        "npx vp run vinext#build",
+        `cd ${sentryFixture}`,
+        "node ../../../../packages/vinext/dist/cli.js build",
+        "node ../../../../packages/vinext/dist/cli.js start --port 3030 --hostname ::",
+      ].join(" && "),
+      cwd: ".",
       port: 3030,
       reuseExistingServer: false,
       timeout: 120_000,
@@ -354,7 +443,7 @@ const projectServers = {
     additionalServers: [
       {
         command: "node event-proxy.mjs",
-        cwd: "./tests/e2e/sentry-nextjs-16-static/fixture",
+        cwd: sentryFixture,
         port: 3031,
         reuseExistingServer: false,
         timeout: 30_000,
@@ -373,11 +462,12 @@ const projectServers = {
     server: {
       // Run vite dev (not wrangler) against the cloudflare example so that
       // configureServer() is exercised with @cloudflare/vite-plugin loaded.
-      command: "VINEXT_RESPONSE_STORE_E2E=1 npx vp dev --port 4178",
+      command: "npx vp dev --port 4178",
       cwd: "./examples/app-router-cloudflare",
       port: 4178,
       reuseExistingServer: !process.env.CI,
       timeout: 30_000,
+      env: { VINEXT_RESPONSE_STORE_E2E: "1" },
     },
   },
   "cloudflare-pages-router-dev": {
@@ -391,11 +481,12 @@ const projectServers = {
     server: {
       // Cover the Worker request stage with raw `_next/data` URLs reaching
       // middleware; the production project keeps the default config.
-      command: "VINEXT_E2E_SKIP_PROXY_URL_NORMALIZE=1 npx vp dev --force --port 4179",
+      command: "npx vp dev --force --port 4179",
       cwd: "./examples/pages-router-cloudflare",
       port: 4179,
       reuseExistingServer: !process.env.CI,
       timeout: 30_000,
+      env: { VINEXT_E2E_SKIP_PROXY_URL_NORMALIZE: "1" },
     },
   },
   "static-export": {
@@ -437,11 +528,12 @@ const projectServers = {
       : {
           // Local builds enable the preview/revalidation test controls.
           command:
-            "npx vp run vinext#build && npx vp run @vinext/cloudflare#build && VINEXT_E2E_CONTROLS=1 npx vp build && npx wrangler dev --config dist/server/wrangler.json --port 4218",
+            "npx vp run vinext#build && npx vp run @vinext/cloudflare#build && npx vp build && npx wrangler dev --config dist/server/wrangler.json --port 4218",
           cwd: "./examples/static-assets-pages",
           port: 4218,
           reuseExistingServer: !process.env.CI,
           timeout: 180_000,
+          env: { VINEXT_E2E_CONTROLS: "1" },
         },
     additionalServers: process.env.VINEXT_E2E_BASE_URL
       ? []
@@ -461,7 +553,7 @@ const projectServers = {
     use: { baseURL: "http://localhost:4215" },
     server: {
       command:
-        "(test -e node_modules || test -L node_modules || ln -s ../../../../examples/app-router-cloudflare/node_modules node_modules) && (cd ../../../.. && npx vp run vinext#build) && npx vp build && npx wrangler dev --config dist/server/wrangler.json --port 4215",
+        "node --no-warnings ../../link-node-modules.mts ../../../../examples/app-router-cloudflare/node_modules && npx vp -C ../../../.. run vinext#build && npx vp build && npx wrangler dev --config dist/server/wrangler.json --port 4215",
       cwd: "./tests/e2e/cloudflare-static-export/fixture",
       port: 4215,
       reuseExistingServer: !process.env.CI,
@@ -512,11 +604,12 @@ const projectServers = {
     use: { baseURL: "http://localhost:4225" },
     server: {
       // Runs Nitro's own Node server, as a node-server deployment does.
-      command: "npx vp run vinext#build && npx vp build && PORT=4225 node .output/server/index.mjs",
+      command: "npx vp run vinext#build && npx vp build && node .output/server/index.mjs",
       cwd: "./tests/fixtures/pages-router-nitro",
       port: 4225,
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
+      env: { PORT: "4225" },
     },
   },
   "app-router-nitro-server": {
@@ -524,11 +617,12 @@ const projectServers = {
     use: { baseURL: "http://localhost:4226" },
     server: {
       // Runs Nitro's own Node server, as a node-server deployment does.
-      command: "npx vp run vinext#build && npx vp build && PORT=4226 node .output/server/index.mjs",
+      command: "npx vp run vinext#build && npx vp build && node .output/server/index.mjs",
       cwd: "./tests/fixtures/app-router-nitro-server",
       port: 4226,
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
+      env: { PORT: "4226" },
     },
   },
   "app-with-src": {
@@ -551,11 +645,12 @@ const projectServers = {
       // prevents Node from resolving missing externals from workspace
       // node_modules and verifies the standalone package is self-contained.
       command:
-        'npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && standalone_dir="$(mktemp -d)" && cp -R dist/standalone/. "$standalone_dir" && PORT=4182 node "$standalone_dir/server.js"',
+        "npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && node ../../e2e/standalone-output/start.mts",
       cwd: "./tests/fixtures/standalone-output",
       port: 4182,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
+      env: { PORT: "4182" },
     },
   },
   "root-layout-redirect": {
@@ -570,6 +665,18 @@ const projectServers = {
         "npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && node ../../../packages/vinext/dist/cli.js start --port 4184",
       cwd: "./tests/fixtures/root-layout-redirect",
       port: 4184,
+      reuseExistingServer: !process.env.CI,
+      timeout: 60_000,
+    },
+  },
+  "app-ssr-external": {
+    testDir: "./tests/e2e/app-ssr-external",
+    use: { baseURL: "http://localhost:4241" },
+    server: {
+      command:
+        "npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && node ../../../packages/vinext/dist/cli.js start --port 4241",
+      cwd: "./tests/fixtures/app-ssr-external",
+      port: 4241,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
     },
@@ -603,7 +710,7 @@ const projectServers = {
     use: { baseURL: "http://localhost:4209" },
     server: {
       command:
-        "(test -e node_modules || test -L node_modules || ln -s ../../../fixtures/ppr-impact-demo/node_modules node_modules) && (cd ../../../.. && npx vp run vinext#build) && node ../../../../packages/vinext/dist/cli.js build && npx wrangler dev --config dist/server/wrangler.json --port 4209",
+        "node --no-warnings ../../link-node-modules.mts ../../../fixtures/ppr-impact-demo/node_modules && npx vp -C ../../../.. run vinext#build && node ../../../../packages/vinext/dist/cli.js build && npx wrangler dev --config dist/server/wrangler.json --port 4209",
       cwd: "./tests/e2e/cacheability-components/fixture",
       port: 4209,
       reuseExistingServer: !process.env.CI,
@@ -615,11 +722,12 @@ const projectServers = {
     use: { baseURL: "http://localhost:4188" },
     server: {
       command:
-        "(test -e node_modules || test -L node_modules || ln -s ../../../fixtures/app-basic/node_modules node_modules) && (cd ../../../.. && npx vp run vinext#build) && NEXT_DEPLOYMENT_ID=vinext-front-redirect-e2e node ../../../../packages/vinext/dist/cli.js build && NEXT_DEPLOYMENT_ID=vinext-front-redirect-e2e node ../../../../packages/vinext/dist/cli.js start --port 4188",
+        "node --no-warnings ../../link-node-modules.mts ../../../fixtures/app-basic/node_modules && npx vp -C ../../../.. run vinext#build && node ../../../../packages/vinext/dist/cli.js build && node ../../../../packages/vinext/dist/cli.js start --port 4188",
       cwd: "./tests/e2e/app-front-redirect-issue/fixture",
       port: 4188,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
+      env: { NEXT_DEPLOYMENT_ID: "vinext-front-redirect-e2e" },
     },
   },
   "pages-router-basepath-dev": {
@@ -627,7 +735,7 @@ const projectServers = {
     use: { baseURL: "http://localhost:4189" },
     server: {
       command:
-        "(test -e node_modules || test -L node_modules || ln -s ../pages-basic/node_modules node_modules) && npx vp dev --port 4189",
+        "node --no-warnings ../../e2e/link-node-modules.mts ../pages-basic/node_modules && npx vp dev --port 4189",
       cwd: "./tests/fixtures/pages-basepath-dev",
       port: 4189,
       reuseExistingServer: !process.env.CI,
@@ -645,7 +753,7 @@ const projectServers = {
     use: { baseURL: "http://localhost:4190" },
     server: {
       command:
-        "(test -e node_modules || test -L node_modules || ln -s ../pages-basic/node_modules node_modules) && npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && node ../../../packages/vinext/dist/cli.js start --port 4190",
+        "node --no-warnings ../../e2e/link-node-modules.mts ../pages-basic/node_modules && npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && node ../../../packages/vinext/dist/cli.js start --port 4190",
       cwd: "./tests/fixtures/pages-basepath-trailing-slash",
       port: 4190,
       reuseExistingServer: !process.env.CI,
@@ -671,11 +779,12 @@ const projectServers = {
       ? undefined
       : {
           command:
-            "VINEXT_ENCODED_PATH_BASEPATH_I18N=1 npx vp run vinext#build && VINEXT_ENCODED_PATH_BASEPATH_I18N=1 node ../../../packages/vinext/dist/cli.js build && VINEXT_ENCODED_PATH_BASEPATH_I18N=1 node ../../../packages/vinext/dist/cli.js start --port 4196",
+            "npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && node ../../../packages/vinext/dist/cli.js start --port 4196",
           cwd: "./tests/fixtures/app-basic",
           port: 4196,
           reuseExistingServer: !process.env.CI,
           timeout: 120_000,
+          env: { VINEXT_ENCODED_PATH_BASEPATH_I18N: "1" },
         },
   },
   "pages-router-complex": {
@@ -702,27 +811,30 @@ const projectServers = {
     },
   },
   "cloudflare-encoded-paths": {
-    testDir: "./tests/e2e/cloudflare-encoded-paths",
+    testDir: "./tests/e2e",
+    testMatch: ["cloudflare-encoded-paths/**/*.spec.ts", "cf-app-basic/**/*.spec.ts"],
     use: { baseURL: "http://localhost:4197" },
     server: {
-      command:
-        "CF_APP_BASIC_RUN_WORKER_FIRST=1 npx vp build && npx wrangler dev --config dist/server/wrangler.json --port 4197",
+      command: "npx vp build && npx wrangler dev --config dist/server/wrangler.json --port 4197",
       cwd: "./tests/fixtures/cf-app-basic",
       port: 4197,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
+      env: { CF_APP_BASIC_RUN_WORKER_FIRST: "1" },
     },
   },
   "cloudflare-dev-run-worker-first": {
-    testDir: "./tests/e2e/cloudflare-dev-run-worker-first",
+    testDir: "./tests/e2e",
+    testMatch: ["cloudflare-dev-run-worker-first/**/*.spec.ts", "cf-app-basic/**/*.spec.ts"],
     use: { baseURL: "http://localhost:4204" },
     server: {
       // Dev with the runWorkerFirst pattern that `vinext init` generates
-      command: "CF_APP_BASIC_RUN_WORKER_FIRST=1 npx vp dev --port 4204",
+      command: "npx vp dev --port 4204",
       cwd: "./tests/fixtures/cf-app-basic",
       port: 4204,
       reuseExistingServer: !process.env.CI,
       timeout: 30_000,
+      env: { CF_APP_BASIC_RUN_WORKER_FIRST: "1" },
     },
   },
   "web-worker-vinext": {
@@ -730,7 +842,7 @@ const projectServers = {
     use: { baseURL: "http://localhost:4200" },
     server: {
       command:
-        "(test -e node_modules || test -L node_modules || ln -s ../../../../fixtures/app-basic/node_modules node_modules) && (cd ../../../../.. && npx vp run vinext#build) && node ../../../../../packages/vinext/dist/cli.js build && node ../../../../../packages/vinext/dist/cli.js start --port 4200",
+        "node --no-warnings ../../../link-node-modules.mts ../../../../fixtures/app-basic/node_modules && npx vp -C ../../../../.. run vinext#build && node ../../../../../packages/vinext/dist/cli.js build && node ../../../../../packages/vinext/dist/cli.js start --port 4200",
       cwd: "./tests/e2e/web-worker/fixtures/vinext",
       port: 4200,
       reuseExistingServer: !process.env.CI,
@@ -742,7 +854,7 @@ const projectServers = {
     use: { baseURL: "http://localhost:4201" },
     server: {
       command:
-        "(test -e node_modules || test -L node_modules || ln -s ../../../../fixtures/cf-app-basic/node_modules node_modules) && (cd ../../../../.. && npx vp run vinext#build) && npx vp build && npx wrangler dev --config dist/server/wrangler.json --port 4201",
+        "node --no-warnings ../../../link-node-modules.mts ../../../../fixtures/cf-app-basic/node_modules && npx vp -C ../../../../.. run vinext#build && npx vp build && npx wrangler dev --config dist/server/wrangler.json --port 4201",
       cwd: "./tests/e2e/web-worker/fixtures/cloudflare",
       port: 4201,
       reuseExistingServer: !process.env.CI,
@@ -797,11 +909,12 @@ const projectServers = {
     use: { baseURL: "http://localhost:4202" },
     server: {
       command:
-        "(test -e node_modules || test -L node_modules || ln -s ../../../fixtures/cf-app-basic/node_modules node_modules) && (cd ../../../.. && npx vp run vinext#build) && NEXT_DEPLOYMENT_ID=test-deployment-id npx vp build && NEXT_DEPLOYMENT_ID=test-deployment-id npx wrangler dev --config dist/server/wrangler.json --port 4202",
+        "node --no-warnings ../../link-node-modules.mts ../../../fixtures/cf-app-basic/node_modules && npx vp -C ../../../.. run vinext#build && npx vp build && npx wrangler dev --config dist/server/wrangler.json --port 4202",
       cwd: "./tests/e2e/nextjs-worker/fixture",
       port: 4202,
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
+      env: { NEXT_DEPLOYMENT_ID: "test-deployment-id" },
     },
   },
 };
@@ -858,6 +971,8 @@ export default defineConfig({
         name: isolatedName,
         testDir: p.testDir,
         testMatch: isolatedTestMatch,
+        // An isolated spec may write files that the others would see.
+        workers: 1,
         ...("use" in p ? { use: p.use } : {}),
       },
     ];

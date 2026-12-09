@@ -1,10 +1,14 @@
+import { execFileSync } from "node:child_process";
+import path from "node:path";
 import { expect, test } from "../fixtures";
+import { linkIfMissing } from "../helpers";
 import {
   FIXTURE_HOOK_TIMEOUT_MS,
   startFixtureDevServer,
   stopFixtureDevServer,
   type FixtureDevServer,
 } from "../../fixture-dev-server.js";
+import { packageBin } from "../../package-bin.js";
 
 const FIXTURE_DIR = `${process.cwd()}/tests/e2e/cloudflare-workers/fixture`;
 const BASE_URL = "http://localhost:4192";
@@ -14,23 +18,33 @@ let server: FixtureDevServer;
 test.describe("Cloudflare Workers dynamic preloads", () => {
   test.beforeAll(async ({ browserName: _browserName }, testInfo) => {
     testInfo.setTimeout(FIXTURE_HOOK_TIMEOUT_MS);
+    linkIfMissing(
+      path.resolve("examples/app-router-cloudflare/node_modules"),
+      path.join(FIXTURE_DIR, "node_modules"),
+    );
+    execFileSync(process.execPath, [packageBin(FIXTURE_DIR, "vite-plus", "vp"), "build"], {
+      cwd: FIXTURE_DIR,
+      stdio: "inherit",
+    });
     server = await startFixtureDevServer({
       name: "pure App Worker",
       root: FIXTURE_DIR,
       port: 4192,
       command: {
-        bin: "sh",
+        bin: process.execPath,
         args: [
-          "-c",
-          "created_node_modules=0; if ! test -e node_modules && ! test -L node_modules; then ln -s ../../../../examples/app-router-cloudflare/node_modules node_modules; created_node_modules=1; fi; trap 'if test \"$created_node_modules\" = 1; then rm node_modules; fi' EXIT; npx vp build && npx wrangler dev --config dist/server/wrangler.json --port 4192",
+          packageBin(FIXTURE_DIR, "wrangler"),
+          "dev",
+          "--config",
+          "dist/server/wrangler.json",
+          "--port",
+          "4192",
         ],
       },
     });
   });
 
-  test.afterAll(() => {
-    stopFixtureDevServer(server?.process);
-  });
+  test.afterAll(() => stopFixtureDevServer(server?.process));
 
   test("hints every script with the CSP nonce on first and later requests", async ({ request }) => {
     // plugin-rsc hints a client component's scripts without the nonce, which
@@ -39,7 +53,11 @@ test.describe("Cloudflare Workers dynamic preloads", () => {
       for (const pass of ["first", "second"]) {
         const response = await request.get(`${BASE_URL}${route}`);
         expect(response.status()).toBe(200);
-        const preloads = (await response.text()).match(/<link\b[^>]*\brel="modulepreload"[^>]*>/g);
+        // Route modules are modulepreloads; next/dynamic chunks are
+        // `rel="preload" as="script"` like Next.js (cloudflare/vinext#5085).
+        const preloads = (await response.text()).match(
+          /<link\b[^>]*\brel="(?:module)?preload"[^>]*>/g,
+        );
         expect(preloads?.length, `${route} (${pass})`).toBeGreaterThan(1);
         expect(
           preloads!.filter((tag) => !tag.includes('nonce="vinext-test-nonce"')),
@@ -64,13 +82,12 @@ test.describe("Cloudflare Workers dynamic preloads", () => {
       "vinext-test-nonce",
     );
 
+    // Next.js hints next/dynamic chunks with `<link rel="preload" as="script">`
+    // (cloudflare/vinext#3438); `crossorigin` lets the module fetch reuse it.
     const dynamicScriptPreloads = page.locator(
-      'link[rel="modulepreload"][as="script"][fetchpriority="low"]',
+      'link[rel="preload"][as="script"][fetchpriority="low"]',
     );
     await expect(dynamicScriptPreloads).not.toHaveCount(0);
-    await expect(page.locator('link[rel="preload"][as="script"][fetchpriority="low"]')).toHaveCount(
-      0,
-    );
     for (const preload of await dynamicScriptPreloads.all()) {
       expect(await preload.getAttribute("crossorigin")).toBe("");
       expect(await preload.evaluate((element) => (element as HTMLLinkElement).nonce)).toBe(

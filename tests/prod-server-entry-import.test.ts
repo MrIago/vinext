@@ -160,6 +160,34 @@ describe("server entry import URL resolution", () => {
     expect(chunk.state.ready).toBe(true);
   });
 
+  it("refreshes the output root's build values for a rebuilt nested entry", async () => {
+    const dir = makeTmpDir();
+    const fixtureDir = path.resolve(import.meta.dirname, "fixtures/prod-server-nested-entry");
+    fs.cpSync(fixtureDir, dir, { recursive: true });
+    const serverDir = path.join(dir, "server");
+    const entryPath = path.join(serverDir, "entries", "index.js");
+    const leafPath = path.join(serverDir, "__vinext_build_values.js");
+    const buildTime = new Date("2026-01-01T00:00:00Z");
+    fs.utimesSync(leafPath, buildTime, buildTime);
+
+    expect((await importServerEntryModule(entryPath, serverDir)).readBuildId()).toBe("first");
+
+    // Rebuild to the same path: only the fixed-name leaf's contents change.
+    // The entry keeps its bytes and mtime, and the leaf keeps its mtime too.
+    fs.copyFileSync(path.join(dir, "rebuild", "__vinext_build_values.js"), leafPath);
+    fs.utimesSync(leafPath, buildTime, buildTime);
+
+    // Concurrent imports after the rebuild all wait for the refresh.
+    const builds = await Promise.all(
+      [0, 1].map(() =>
+        importServerEntryModule(entryPath, serverDir).then((entry) => entry.readBuildId()),
+      ),
+    );
+    expect(builds).toEqual(["second", "second"]);
+    // The entry is evaluated again, so its top-level reads see the new values.
+    expect((await importServerEntryModule(entryPath, serverDir)).buildId).toBe("second");
+  });
+
   it("rebinds require relative to each ESM server entry", async () => {
     function writeEntry(value: string): string {
       const dir = makeTmpDir();
@@ -187,5 +215,65 @@ describe("server entry import URL resolution", () => {
     ]);
     expect(first.loaded).toBe("first entry");
     expect(second.loaded).toBe("second entry");
+  });
+
+  it("keeps the plugin-rsc loaders each entry installs to that entry", async () => {
+    // A built SSR entry installs `__vite_rsc_client_require__` as it
+    // evaluates. A second server's build loaded in the same process must not
+    // repoint the first server's renders at its own client references.
+    function writeEntry(value: string): string {
+      const dir = makeTmpDir();
+      const entryPath = path.join(dir, "entry.mjs");
+      fs.writeFileSync(
+        entryPath,
+        [
+          `globalThis.__vite_rsc_client_require__ = () => ${JSON.stringify(value)};`,
+          // Read again once both entries have loaded, in this entry's own
+          // async context, like a later render.
+          "export const later = globalThis.__vinextEntryGlobalsGate.then(",
+          "  () => globalThis.__vite_rsc_client_require__(),",
+          ");",
+          "",
+        ].join("\n"),
+      );
+      return entryPath;
+    }
+
+    const key = "__vite_rsc_client_require__";
+    const originalExists = Reflect.has(globalThis, key);
+    const originalValue = Reflect.get(globalThis, key);
+    const embedderRequire = () => "embedder";
+    let openGate!: () => void;
+    Reflect.set(
+      globalThis,
+      "__vinextEntryGlobalsGate",
+      new Promise<void>((resolve) => {
+        openGate = resolve;
+      }),
+    );
+    Reflect.set(globalThis, key, embedderRequire);
+    try {
+      const first = await importServerEntryModule(writeEntry("first entry"));
+      const second = await importServerEntryModule(writeEntry("second entry"));
+      openGate();
+
+      expect(await first.later).toBe("first entry");
+      expect(await second.later).toBe("second entry");
+      // Outside every entry the last write wins, as on a plain global: the
+      // value the embedding set earlier (or an older build left behind) does
+      // not shadow the loaders the entry installed afterwards, so an
+      // embedding calling that entry's handler directly resolves against it.
+      expect((Reflect.get(globalThis, key) as unknown as () => string)()).toBe("second entry");
+      // A later write by the embedding is what it reads back.
+      Reflect.set(globalThis, key, embedderRequire);
+      expect(Reflect.get(globalThis, key)).toBe(embedderRequire);
+    } finally {
+      Reflect.deleteProperty(globalThis, "__vinextEntryGlobalsGate");
+      if (originalExists) {
+        Reflect.set(globalThis, key, originalValue);
+      } else {
+        Reflect.deleteProperty(globalThis, key);
+      }
+    }
   });
 });

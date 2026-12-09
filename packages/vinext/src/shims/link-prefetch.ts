@@ -1,4 +1,5 @@
 import { hasBasePath, stripBasePath } from "../utils/base-path.js";
+import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 import { collapseLeadingSlashes, isAbsoluteOrProtocolRelativeUrl } from "./url-utils.js";
 
 export type LinkPrefetchIntent = "viewport" | "intent";
@@ -16,7 +17,7 @@ export type LinkPrefetchDecision =
 
 export function canLinkPrefetch(input: {
   nodeEnv: string | undefined;
-  prefetch: boolean | "auto" | null | undefined;
+  prefetch: boolean | "auto" | "shell" | "prefetch" | "navigation" | null | undefined;
   isDangerous: boolean;
 }): boolean {
   return input.nodeEnv === "production" && input.prefetch !== false && !input.isDangerous;
@@ -24,7 +25,7 @@ export function canLinkPrefetch(input: {
 
 export function canLinkIntentPrefetch(input: {
   nodeEnv: string | undefined;
-  prefetch: boolean | "auto" | null | undefined;
+  prefetch: boolean | "auto" | "shell" | "prefetch" | "navigation" | null | undefined;
   isDangerous: boolean;
   routerMode: LinkPrefetchRouterMode;
 }): boolean {
@@ -34,7 +35,7 @@ export function canLinkIntentPrefetch(input: {
 
 export function getLinkPrefetchDecision(input: {
   nodeEnv: string | undefined;
-  prefetch: boolean | "auto" | null | undefined;
+  prefetch: boolean | "auto" | "shell" | "prefetch" | "navigation" | null | undefined;
   isDangerous: boolean;
   intent: LinkPrefetchIntent;
   routerMode?: LinkPrefetchRouterMode;
@@ -75,7 +76,8 @@ export function getLinkPrefetchHref(input: {
     if (parsed.origin !== current.origin) return null;
 
     // Never a protocol-relative "//host" path, matching toSameOriginAppPath().
-    const pathname = collapseLeadingSlashes(parsed.pathname);
+    // Unreserved escapes are decoded first, as navigation does.
+    const pathname = collapseLeadingSlashes(decodePercentEncodedUnreserved(parsed.pathname));
     if (!basePath) {
       return pathname + parsed.search + parsed.hash;
     }

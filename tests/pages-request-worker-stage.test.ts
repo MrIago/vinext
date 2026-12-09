@@ -12,11 +12,14 @@ import {
   VINEXT_CACHEABILITY_PROBE_HEADER,
   VINEXT_CACHEABILITY_PROBE_ROUTE_HEADER,
   VINEXT_EXPECTED_WORKER_VERSION_HEADER,
+  VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { serializeWorkerCacheabilityProbeRoute } from "../packages/vinext/src/server/cacheability-request.js";
 import { VINEXT_CACHE_IDENTITY_ORIGIN } from "../packages/vinext/src/server/multi-stage.js";
 import { withRequestStageBypassCacheState } from "../packages/vinext/src/server/cache-headers.js";
+import { traceCachedResponseStart } from "../packages/vinext/src/server/response-start-tracing.js";
 import type { DispatchWorkerResponseStage } from "../packages/vinext/src/server/worker-stages.js";
 import type { MiddlewareResult } from "../packages/vinext/src/server/pages-request-pipeline.js";
 import {
@@ -48,6 +51,7 @@ const mocks = vi.hoisted(() => ({
     beforeFiles: [] as Array<Record<string, unknown>>,
     fallback: [] as Array<Record<string, unknown>>,
   },
+  configOverrides: {} as { basePath?: string; trailingSlash?: boolean },
   ensureInstrumentation: vi.fn(),
   i18n: { defaultLocale: "en", locales: ["en", "fr"] } as {
     defaultLocale: string;
@@ -55,13 +59,18 @@ const mocks = vi.hoisted(() => ({
     locales: string[];
   },
   ensureResponseInstrumentation: vi.fn(),
+  hasMiddleware: false,
   matchApiRoute: vi.fn((url: string) =>
     url === "/api/hello"
       ? { route: { dataKind: "dynamic", isDynamic: false, pattern: "/api/hello" } }
       : null,
   ),
   matchPageRoute: vi.fn<
-    (url: string) => {
+    (
+      url: string,
+      request?: Request,
+      excludedPatterns?: ReadonlySet<string>,
+    ) => {
       route: { dataKind: string; isDynamic: boolean; pattern: string };
     } | null
   >((url: string) => ({
@@ -115,7 +124,9 @@ vi.mock("virtual:vinext-pages-request-entry", () => ({
     "/literal%name.js",
     "/literal%2Fname.js",
   ]),
-  hasMiddleware: false,
+  get hasMiddleware() {
+    return mocks.hasMiddleware;
+  },
   hasRequestAwareDocument: false,
   matchApiRoute: mocks.matchApiRoute,
   matchPageRoute: mocks.matchPageRoute,
@@ -128,6 +139,12 @@ vi.mock("virtual:vinext-pages-request-entry", () => ({
     i18n: mocks.i18n,
     redirects: mocks.configRedirects,
     rewrites: mocks.configRewrites,
+    get basePath() {
+      return mocks.configOverrides.basePath;
+    },
+    get trailingSlash() {
+      return mocks.configOverrides.trailingSlash;
+    },
   },
 }));
 
@@ -219,6 +236,32 @@ describe("Pages Worker request stage", () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  it("redirects the bare basePath to its trailing-slash root before routing", async () => {
+    // The stage reads its config at module load.
+    Object.assign(mocks.configOverrides, { basePath: "/docs", trailingSlash: true });
+    vi.resetModules();
+    try {
+      const stage = await import("../packages/vinext/src/server/pages-request-stage-entry.js");
+      const dispatch = vi.fn<DispatchWorkerResponseStage>();
+
+      const response = await stage.handleRequestStage(
+        new Request("https://example.com/docs?q=1"),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      expect(response.status).toBe(308);
+      expect(response.headers.get("location")).toBe("/docs/?q=1");
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(mocks.runMiddleware).not.toHaveBeenCalled();
+    } finally {
+      delete mocks.configOverrides.basePath;
+      delete mocks.configOverrides.trailingSlash;
+      vi.resetModules();
+    }
+  });
+
   it("dispatches an ordinary page with a versioned build envelope", async () => {
     const dispatch = vi.fn<DispatchWorkerResponseStage>(async () => new Response("remote"));
     const response = await handleRequestStage(
@@ -245,6 +288,72 @@ describe("Pages Worker request stage", () => {
       { cache: "shared" },
     );
     expect(mocks.renderResponse).not.toHaveBeenCalled();
+  });
+
+  it("returns a cache replay's body without reading it", async () => {
+    const stored = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("stored"));
+        controller.close();
+      },
+    });
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (_request, props) =>
+      traceCachedResponseStart(
+        new Response(stored, { headers: { "Content-Type": "text/html" } }),
+        "HIT",
+        props,
+        "GET",
+      ),
+    );
+
+    const response = await handleRequestStage(
+      new Request("https://example.com/page"),
+      undefined,
+      undefined,
+      dispatch,
+    );
+
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(response.body).toBe(stored);
+    await expect(response.text()).resolves.toBe("stored");
+  });
+
+  it("returns a cache replay's body unread when middleware and next.config add headers", async () => {
+    mocks.runMiddleware.mockResolvedValue({
+      continue: true,
+      responseHeaders: new Headers({ "x-middleware": "1" }),
+    });
+    mocks.configHeaders.push({
+      source: "/en/page",
+      headers: [{ key: "x-config", value: "1" }],
+    });
+    const stored = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("stored"));
+        controller.close();
+      },
+    });
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (_request, props) =>
+      traceCachedResponseStart(
+        new Response(stored, { headers: { "Content-Type": "text/html" } }),
+        "HIT",
+        props,
+        "GET",
+      ),
+    );
+
+    const response = await handleRequestStage(
+      new Request("https://example.com/page"),
+      undefined,
+      undefined,
+      dispatch,
+    );
+
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(response.headers.get("x-middleware")).toBe("1");
+    expect(response.headers.get("x-config")).toBe("1");
+    expect(response.body).toBe(stored);
+    await expect(response.text()).resolves.toBe("stored");
   });
 
   // A Node multi-stage adapter can keep a `#fragment` sent on the request
@@ -483,6 +592,155 @@ describe("Pages Worker request stage", () => {
     const stageRequest = dispatch.mock.calls[0]?.[0];
     expect(stageRequest?.headers.get(VINEXT_EXPECTED_WORKER_VERSION_HEADER)).toBe("version-a");
     expect(stageRequest?.headers.get(VINEXT_PRERENDER_SECRET_HEADER)).toBeNull();
+  });
+
+  // Like `next build`, which prerenders `/404` from `pages/404` or `_error` on
+  // its own (export worker loadComponents), the prerender's not-found
+  // endpoint renders the 404 page without middleware or route matching.
+  describe("prerender not-found endpoint", () => {
+    const notFoundRequest = (
+      path = "/__vinext/prerender/not-found?locale=fr",
+      secret = "prerender-secret",
+    ) =>
+      new Request(`https://example.com${path}`, {
+        headers: { [VINEXT_PRERENDER_SECRET_HEADER]: secret },
+      });
+    const notFoundProps = (renderPath: string) => ({
+      buildId: "request-build",
+      cacheability: { policyHeaders: null, probeMode: null, resolvedRoutePathname: renderPath },
+      kind: "pages-page",
+      protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+      requestHost: "example.com",
+      renderOptions: { notFoundPage: true, originalUrl: renderPath },
+      resolvedUrl: renderPath,
+      sharedAcrossHosts: false,
+      stagedHeaders: null,
+    });
+
+    it.each([
+      { search: "?locale=fr", renderPath: "/fr/404" },
+      { search: "?locale=en", renderPath: "/404" },
+      { search: "", renderPath: "/404" },
+    ])("dispatches the 404 page for '$search' on its own", async ({ search, renderPath }) => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      try {
+        const dispatch = vi.fn<DispatchWorkerResponseStage>(
+          async () => new Response("custom 404", { status: 404 }),
+        );
+        const response = await handleRequestStage(
+          notFoundRequest(`/__vinext/prerender/not-found${search}`),
+          undefined,
+          undefined,
+          dispatch,
+        );
+
+        expect(response.status).toBe(404);
+        await expect(response.text()).resolves.toBe("custom 404");
+        expect(dispatch).toHaveBeenCalledExactlyOnceWith(
+          expect.any(Request),
+          notFoundProps(renderPath),
+          { cache: "bypass" },
+        );
+        const stageRequest = dispatch.mock.calls[0]?.[0];
+        expect(new URL(stageRequest!.url).pathname).toBe(renderPath);
+        expect(stageRequest?.headers.get(VINEXT_PRERENDER_SECRET_HEADER)).toBeNull();
+        expect(mocks.runMiddleware).not.toHaveBeenCalled();
+        expect(mocks.matchPageRoute).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("renders the 404 page on its own in the single-stage Worker", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      try {
+        const response = await worker.fetch(notFoundRequest());
+
+        await expect(response.text()).resolves.toBe("local");
+        expect(mocks.renderResponse).toHaveBeenCalledOnce();
+        expect(mocks.renderResponse.mock.calls[0]?.[3]).toEqual(notFoundProps("/fr/404"));
+        expect(mocks.runMiddleware).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    // The response stage's page handler marks a throwing 404 page itself.
+    it("passes the response stage's marked render error through", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      try {
+        const dispatch = vi.fn<DispatchWorkerResponseStage>(
+          async () =>
+            new Response("Internal Server Error", {
+              status: 500,
+              headers: {
+                [VINEXT_PRERENDER_RENDER_ERROR_HEADER]: VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+              },
+            }),
+        );
+        const failed = await handleRequestStage(notFoundRequest(), undefined, undefined, dispatch);
+        expect(dispatch).toHaveBeenCalledOnce();
+        expect(failed.status).toBe(500);
+        expect(failed.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(
+          VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("marks the 404 page's own render error", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const dispatch = vi.fn<DispatchWorkerResponseStage>(async () => {
+          throw new Error("404 page failed");
+        });
+        const failed = await handleRequestStage(notFoundRequest(), undefined, undefined, dispatch);
+        expect(failed.status).toBe(500);
+        expect(failed.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(
+          VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+        );
+
+        const badLocale = await handleRequestStage(
+          notFoundRequest("/__vinext/prerender/not-found?locale=de"),
+          undefined,
+          undefined,
+          dispatch,
+        );
+        expect(badLocale.status).toBe(400);
+        expect(dispatch).toHaveBeenCalledOnce();
+      } finally {
+        consoleError.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    });
+
+    // A deployed Worker never answers it: the path is routed like any other.
+    it.each([
+      { name: "outside the prerender", prerender: false },
+      { name: "with another secret", prerender: true, secret: "other-secret" },
+      { name: "under a locale prefix", prerender: true, path: "/fr/__vinext/prerender/not-found" },
+    ])("routes the path $name", async ({ prerender, secret, path }) => {
+      if (prerender) vi.stubEnv("VINEXT_PRERENDER", "1");
+      try {
+        const dispatch = vi.fn<DispatchWorkerResponseStage>(async () => new Response("routed"));
+        const response = await handleRequestStage(
+          notFoundRequest(path, secret),
+          undefined,
+          undefined,
+          dispatch,
+        );
+
+        await expect(response.text()).resolves.toBe("routed");
+        expect(mocks.runMiddleware).toHaveBeenCalled();
+        for (const [, props] of dispatch.mock.calls) {
+          expect(props.kind === "pages-page" && props.renderOptions?.notFoundPage).toBeFalsy();
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
   });
 
   it("keeps pathname-eligible middleware outside shared-stage classification", async () => {
@@ -892,6 +1150,36 @@ describe("Pages Worker request stage", () => {
     expect(mocks.renderResponse).not.toHaveBeenCalled();
   });
 
+  // The response stage keeps these first when user code replaces Set-Cookie
+  // (Next.js patchSetHeaderWithCookieSupport); config cookies are not included.
+  it.each([
+    { name: "a middleware cookie", middlewareCookie: true, staged: ["mw=1; Path=/"] },
+    { name: "only a config cookie", middlewareCookie: false, staged: ["cfg=1; Path=/"] },
+  ])(
+    "marks only middleware's own Set-Cookie values for the response stage with $name",
+    async ({ middlewareCookie, staged }) => {
+      mocks.configHeaders.push({
+        source: "/:path*",
+        headers: [{ key: "Set-Cookie", value: "cfg=1; Path=/" }],
+      });
+      const responseHeaders = new Headers();
+      if (middlewareCookie) responseHeaders.append("Set-Cookie", "mw=1; Path=/");
+      mocks.runMiddleware.mockResolvedValue({ continue: true, responseHeaders });
+      const dispatch = vi.fn<DispatchWorkerResponseStage>(async () => new Response("api"));
+
+      await handleRequestStage(
+        new Request("https://example.com/api/hello"),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      const props = dispatch.mock.calls[0]?.[1];
+      expect(new Headers(props?.stagedHeaders ?? []).getSetCookie()).toEqual(staged);
+      expect(props?.middlewareSetCookies).toEqual(middlewareCookie ? staged : undefined);
+    },
+  );
+
   it("authenticates probes before filtering and bypasses the shared transport", async () => {
     const dispatch = vi.fn<DispatchWorkerResponseStage>(async () => new Response("probe"));
     const response = await handleRequestStage(
@@ -1058,6 +1346,287 @@ describe("Pages Worker request stage", () => {
     );
   });
 
+  it("classifies a render past a rejecting fallback: false page by the route it renders", async () => {
+    mocks.matchPageRoute.mockImplementation((_url, _request, excluded) =>
+      excluded?.has("/[slug]")
+        ? { route: { dataKind: "server", isDynamic: true, pattern: "/[[...path]]" } }
+        : { route: { dataKind: "static", isDynamic: true, pattern: "/[slug]" } },
+    );
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (_request, props) => {
+      const rejected = props.kind === "pages-page" && !props.renderOptions?.noFallbackRoutes;
+      return new Response(rejected ? "rejected" : "catch-all", {
+        status: rejected ? 404 : 200,
+        headers: rejected ? { "x-vinext-pages-no-fallback": encodeURIComponent("/[slug]") } : {},
+      });
+    });
+
+    const response = await handleRequestStage(
+      new Request("https://example.com/unlisted"),
+      undefined,
+      undefined,
+      dispatch,
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.text()).resolves.toBe("catch-all");
+    expect(response.headers.has("x-vinext-pages-no-fallback")).toBe(false);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    const [first, second] = dispatch.mock.calls.map((call) => call[1]);
+    if (first?.kind !== "pages-page" || second?.kind !== "pages-page") {
+      throw new Error("expected page dispatches");
+    }
+    expect(first.renderOptions).toEqual({ reportNoFallback: true });
+    expect(first.stagedHeaders).toBeNull();
+    expect(second.renderOptions).toEqual({
+      noFallbackRoutes: ["/[slug]"],
+      reportNoFallback: true,
+    });
+    // The getServerSideProps catch-all keeps its request headers in the stage.
+    expect(second.stagedHeaders).not.toBeNull();
+  });
+
+  it("hands the request body to the page that answers past a rejecting page", async () => {
+    mocks.matchPageRoute.mockImplementation((_url, _request, excluded) =>
+      excluded?.has("/[slug]")
+        ? { route: { dataKind: "server", isDynamic: true, pattern: "/[[...path]]" } }
+        : { route: { dataKind: "static", isDynamic: true, pattern: "/[slug]" } },
+    );
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (request, props) => {
+      // A remote transport reads the body while sending each render.
+      const body = await request.text();
+      const rejected = props.kind === "pages-page" && !props.renderOptions?.noFallbackRoutes;
+      return rejected
+        ? new Response(null, {
+            status: 404,
+            headers: { "x-vinext-pages-no-fallback": encodeURIComponent("/[slug]") },
+          })
+        : new Response(`catch-all: ${body}`);
+    });
+
+    const response = await handleRequestStage(
+      new Request("https://example.com/unlisted", { body: "payload", method: "POST" }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.text()).resolves.toBe("catch-all: payload");
+    expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it("releases a copied body the rejecting dispatch leaves unread", async () => {
+    mocks.matchPageRoute.mockImplementation((_url, _request, excluded) =>
+      excluded?.has("/[slug]")
+        ? { route: { dataKind: "server", isDynamic: true, pattern: "/[[...path]]" } }
+        : { route: { dataKind: "static", isDynamic: true, pattern: "/[slug]" } },
+    );
+    const unread: Request[] = [];
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (request, props) => {
+      if (props.kind === "pages-page" && !props.renderOptions?.noFallbackRoutes) {
+        // Answers without reading the body, as a cache hit does.
+        unread.push(request);
+        return new Response(null, {
+          status: 404,
+          headers: { "x-vinext-pages-no-fallback": encodeURIComponent("/[slug]") },
+        });
+      }
+      return new Response(`catch-all: ${await request.text()}`);
+    });
+
+    const response = await handleRequestStage(
+      new Request("https://example.com/unlisted", { body: "payload", method: "POST" }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+
+    await expect(response.text()).resolves.toBe("catch-all: payload");
+    expect(unread).toHaveLength(1);
+    await expect(unread[0]!.body?.getReader().read()).resolves.toEqual({
+      done: true,
+      value: undefined,
+    });
+  });
+
+  it("releases the retained request body once a page that may reject answers", async () => {
+    mocks.matchPageRoute.mockImplementation(() => ({
+      route: { dataKind: "static", isDynamic: true, pattern: "/[slug]" },
+    }));
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(
+      async (request) => new Response(`slug: ${await request.text()}`),
+    );
+    const cancel = vi.spyOn(ReadableStream.prototype, "cancel");
+
+    try {
+      const response = await handleRequestStage(
+        new Request("https://example.com/listed", { body: "payload", method: "POST" }),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      await expect(response.text()).resolves.toBe("slug: payload");
+      // The page read its copy; the retained source branch is cancelled.
+      expect(cancel).toHaveBeenCalled();
+    } finally {
+      cancel.mockRestore();
+    }
+  });
+
+  it("classifies a probe that resumes past a rejecting page to an external rewrite", async () => {
+    // The rejection is internal transport, so routing that then ends in this
+    // stage still answers the probe with its envelope.
+    mocks.matchPageRoute.mockImplementation((_url, _request, excluded) =>
+      excluded?.has("/[slug]")
+        ? null
+        : { route: { dataKind: "static", isDynamic: true, pattern: "/[slug]" } },
+    );
+    mocks.configRewrites.fallback.push({
+      source: "/en/unlisted",
+      destination: "https://upstream.example/unlisted",
+    });
+    const upstream = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => new Response("upstream"));
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(
+      async () =>
+        new Response(null, {
+          status: 404,
+          headers: { "x-vinext-pages-no-fallback": encodeURIComponent("/[slug]") },
+        }),
+    );
+
+    try {
+      const response = await handleRequestStage(
+        new Request("https://example.com/unlisted?__vinext_cacheability_probe=one", {
+          headers: {
+            [VINEXT_CACHEABILITY_PROBE_HEADER]: "1",
+            [VINEXT_CACHEABILITY_PROBE_ROUTE_HEADER]: serializeWorkerCacheabilityProbeRoute({
+              kind: "pages-page",
+              pattern: "/[slug]",
+            }),
+            [VINEXT_PRERENDER_SECRET_HEADER]: "prerender-secret",
+          },
+        }),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      expect(dispatch).toHaveBeenCalledOnce();
+      expect(upstream).toHaveBeenCalledOnce();
+      await expect(response.json()).resolves.toMatchObject({
+        scope: "identity",
+        state: "dynamic",
+        status: 200,
+        version: 1,
+      });
+    } finally {
+      upstream.mockRestore();
+    }
+  });
+
+  it("keeps the rejecting page's policy off an external rewrite routing resumes to", async () => {
+    // proxyConfigRewrite() sends the upstream without the staged config
+    // headers; the rejection must not carry them in through the shared policy.
+    mocks.matchPageRoute.mockImplementation((_url, _request, excluded) =>
+      excluded?.has("/[slug]")
+        ? null
+        : { route: { dataKind: "static", isDynamic: true, pattern: "/[slug]" } },
+    );
+    mocks.configHeaders.push({
+      source: "/en/unlisted",
+      headers: [{ key: "Cache-Control", value: "private, no-store" }],
+    });
+    mocks.configRewrites.fallback.push({
+      source: "/en/unlisted",
+      destination: "https://upstream.example/unlisted",
+    });
+    const upstream = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(
+        async () =>
+          new Response("upstream", { headers: { "Cache-Control": "public, max-age=300" } }),
+      );
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(
+      async () =>
+        new Response(null, {
+          status: 404,
+          headers: { "x-vinext-pages-no-fallback": encodeURIComponent("/[slug]") },
+        }),
+    );
+
+    try {
+      const response = await handleRequestStage(
+        new Request("https://example.com/unlisted"),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      expect(dispatch.mock.calls[0]?.[2]).toEqual({ cache: "shared" });
+      expect(upstream).toHaveBeenCalledOnce();
+      await expect(response.text()).resolves.toBe("upstream");
+      expect(response.headers.get("cache-control")).toBe("public, max-age=300");
+    } finally {
+      upstream.mockRestore();
+    }
+  });
+
+  it("drops a policy an earlier render captured once a page rejects the path", async () => {
+    // A route miss renders 404 and captures the config policy, a fallback
+    // rewrite reaches a rejecting page, and routing resumes to an external
+    // rewrite, which proxyConfigRewrite() sends without the staged config
+    // headers.
+    mocks.matchPageRoute.mockImplementation((url, _request, excluded) => {
+      if (String(url).includes("second")) {
+        return excluded?.has("/[slug]")
+          ? null
+          : { route: { dataKind: "static", isDynamic: true, pattern: "/[slug]" } };
+      }
+      return null;
+    });
+    mocks.configHeaders.push({
+      source: "/en/unlisted",
+      headers: [{ key: "Cache-Control", value: "private, no-store" }],
+    });
+    mocks.configRewrites.fallback.push(
+      { source: "/en/unlisted", destination: "/second" },
+      { source: "/:path*", destination: "https://upstream.example/unlisted" },
+    );
+    const upstream = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(
+        async () =>
+          new Response("upstream", { headers: { "Cache-Control": "public, max-age=300" } }),
+      );
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (_request, props) =>
+      props.kind === "pages-page" && String(props.resolvedUrl).includes("second")
+        ? new Response(null, {
+            status: 404,
+            headers: { "x-vinext-pages-no-fallback": encodeURIComponent("/[slug]") },
+          })
+        : new Response("missing", { status: 404 }),
+    );
+
+    try {
+      const response = await handleRequestStage(
+        new Request("https://example.com/unlisted"),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      expect(dispatch).toHaveBeenCalledTimes(2);
+      expect(upstream).toHaveBeenCalledOnce();
+      await expect(response.text()).resolves.toBe("upstream");
+      expect(response.headers.get("cache-control")).toBe("public, max-age=300");
+    } finally {
+      upstream.mockRestore();
+    }
+  });
+
   it("applies an outer private browser policy without changing shared Pages storage", async () => {
     const adapter: CdnCacheAdapter = {
       ownsBackgroundRevalidation: false,
@@ -1106,6 +1675,61 @@ describe("Pages Worker request stage", () => {
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(response.headers.get("cdn-cache-control")).toBe("public, max-age=60");
     await expect(response.text()).resolves.toBe("cached page");
+  });
+
+  // Next.js router-server.ts sets its never-cache policy on a data miss after
+  // middleware's response headers, so a middleware Cache-Control can't win.
+  it("keeps the never-cache policy on a middleware data miss", async () => {
+    mocks.hasMiddleware = true;
+    vi.resetModules();
+    try {
+      const { handleRequestStage: handleWithMiddleware } =
+        await import("../packages/vinext/src/server/pages-request-stage-entry.js");
+      mocks.matchPageRoute.mockImplementation(() => null);
+      mocks.normalizeDataRequest.mockImplementation((request: Request) => {
+        const url = new URL(request.url);
+        url.pathname = "/missing";
+        return {
+          isDataReq: true,
+          normalizedPathname: "/missing",
+          notFoundResponse: null,
+          request: new Request(url, request),
+        };
+      });
+      mocks.runMiddleware.mockResolvedValue({
+        continue: true,
+        responseHeaders: new Headers({ "Cache-Control": "public, s-maxage=3600" }),
+      });
+      const dispatch = vi.fn<DispatchWorkerResponseStage>(
+        async () => new Response("miss", { status: 404 }),
+      );
+
+      const response = await handleWithMiddleware(
+        new Request("https://example.com/_next/data/request-build/missing.json"),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      expect(dispatch.mock.calls[0]?.[2]).toEqual({ cache: "shared" });
+      expect(response.status).toBe(404);
+      expect(response.headers.get("x-nextjs-matched-path")).toBe("/en/missing");
+      expect(response.headers.get("Cache-Control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      await expect(response.text()).resolves.toBe("{}");
+    } finally {
+      mocks.hasMiddleware = false;
+      mocks.matchPageRoute.mockReset();
+      mocks.matchPageRoute.mockImplementation((url: string) => ({
+        route: {
+          dataKind: url.startsWith("/gssp") ? "server" : "static",
+          isDynamic: false,
+          pattern: url.startsWith("/gssp") ? "/gssp" : "/page",
+        },
+      }));
+      vi.resetModules();
+    }
   });
 
   // Next.js applies middleware/config response headers before rendering, and
@@ -1232,10 +1856,32 @@ describe("Pages Worker request stage", () => {
       "1",
     );
     expect(response.headers.has(PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER)).toBe(false);
-    expect(dispatch.mock.calls[0]?.[1]).toMatchObject({
-      kind: "pages-page",
-      stagedHeaders: [],
-    });
+    // A getStaticProps page renders as its cookie-less GET, whose identity the
+    // transport stores the render under and, with `unstable_onlyGenerated`,
+    // asks whether the page was generated (pages-handler.ts:553, v16.4.6).
+    // Without a host-free identity, that GET is the page on this host.
+    const [, props, options] = dispatch.mock.calls[0]!;
+    expect(props).toMatchObject({ kind: "pages-page", stagedHeaders: null });
+    expect(options.cache).toBe("bypass");
+    expect(options.revalidatedCacheIdentity!.props).toBe(props);
+    expect(options.revalidatedCacheIdentity!.request.method).toBe("GET");
+    expect(options.revalidatedCacheIdentity!.request.url).toBe("https://example.com/page");
+    expect(options.revalidatedCacheIdentity!.request.headers.has("x-prerender-revalidate")).toBe(
+      false,
+    );
+
+    // A getServerSideProps page has no stored GET to revalidate.
+    dispatch.mockClear();
+    await handleRequestStage(
+      new Request("https://example.com/gssp", {
+        headers: { "x-prerender-revalidate": "build-secret" },
+        method: "HEAD",
+      }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    expect(dispatch.mock.calls[0]?.[1]).toMatchObject({ stagedHeaders: [] });
     expect(dispatch.mock.calls[0]?.[2]).toEqual({ cache: "bypass" });
   });
 

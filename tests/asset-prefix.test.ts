@@ -37,7 +37,10 @@ import {
 } from "../packages/vinext/src/utils/asset-prefix.js";
 import { manifestFileWithAssetPrefix } from "../packages/vinext/src/utils/manifest-paths.js";
 import { createWorkerFileNames } from "../packages/vinext/src/build/client-build-config.js";
-import { resolveAppRouterAssetPath } from "../packages/vinext/src/server/prod-server.js";
+import {
+  resolveAppRouterAssetPath,
+  resolveServiceWorkerAssetPath,
+} from "../packages/vinext/src/server/prod-server.js";
 import { normalizeAssetPrefix } from "../packages/vinext/src/config/next-config.js";
 import { renderVinextBuiltUrl } from "../packages/vinext/src/utils/built-asset-url.js";
 
@@ -118,13 +121,29 @@ describe("renderVinextBuiltUrl", () => {
     );
   });
 
-  it("preserves one native ESM module identity for JavaScript hosts", () => {
+  it("versions chunks JavaScript hosts name, as the imports between chunks are (#3437)", () => {
+    // Next.js test/e2e/app-dir/worker: every `/_next/` request carries `dpl`.
     expect(renderVinextBuiltUrl("_next/static/chunk.js", "", "dpl_123", "js")).toBe(
+      "/_next/static/chunk.js?dpl=dpl_123",
+    );
+    expect(renderVinextBuiltUrl("_next/static/chunk.js", "", undefined, "js")).toBe(
       "/_next/static/chunk.js",
+    );
+    expect(
+      renderVinextBuiltUrl("_next/static/media/font.abcd1234.woff2", "", "dpl_123", "js"),
+    ).toBe("/_next/static/media/font.abcd1234.woff2");
+  });
+
+  it("versions stylesheets JavaScript hosts name, like the links the server renders", () => {
+    expect(renderVinextBuiltUrl("_next/static/css/page.css", "", "dpl_123", "js")).toBe(
+      "/_next/static/css/page.css?dpl=dpl_123",
+    );
+    expect(renderVinextBuiltUrl("cdn/_next/static/css/page.css", "/cdn", "dpl_123", "js")).toBe(
+      "/cdn/_next/static/css/page.css?dpl=dpl_123",
     );
   });
 
-  it("versions worker entries and worker-owned assets without versioning app chunks", () => {
+  it("versions worker entries and worker-owned assets", () => {
     expect(
       renderVinextBuiltUrl(
         "_next/static/workers/image-worker.js",
@@ -143,6 +162,36 @@ describe("renderVinextBuiltUrl", () => {
         "_next/static/workers/image-worker.js",
       ),
     ).toBe("/_next/static/test-image.png?dpl=dpl_123");
+  });
+
+  it("keeps font files referenced from CSS query-free", () => {
+    // Fonts are content-hashed and preloaded by their bare URL (see
+    // tests/app-router-font-google-prod.test.ts); a deployment query on the
+    // `@font-face` url() would make the browser download them twice.
+    for (const ext of ["woff2", "woff", "ttf", "otf", "eot"]) {
+      expect(
+        renderVinextBuiltUrl(`_next/static/media/font.abcd1234.${ext}`, "", "dpl_123", "css"),
+      ).toBe(`/_next/static/media/font.abcd1234.${ext}`);
+    }
+    expect(renderVinextBuiltUrl("_next/static/media/bg.abcd1234.png", "", "dpl_123", "css")).toBe(
+      "/_next/static/media/bg.abcd1234.png?dpl=dpl_123",
+    );
+  });
+
+  it("names font files in stylesheets without a deployment ID, as their preloads do", () => {
+    // A next/font CSS module names its font files with a Vite query.
+    expect(
+      renderVinextBuiltUrl(
+        "_next/static/media/geist.B1a2C3d4.woff2?vinext_css_url_asset=geist.woff2",
+        "",
+        "dpl_123",
+        "css",
+        "layout.tsx.css",
+      ),
+    ).toBe("/_next/static/media/geist.B1a2C3d4.woff2?vinext_css_url_asset=geist.woff2");
+    expect(
+      renderVinextBuiltUrl("_next/static/media/hero.png", "", "dpl_123", "css", "page.css"),
+    ).toBe("/_next/static/media/hero.png?dpl=dpl_123");
   });
 
   it("combines path asset prefixes and deployment IDs", () => {
@@ -170,6 +219,29 @@ describe("renderVinextBuiltUrl", () => {
 
     expect(renderBuiltUrl).toBeTypeOf("function");
     expect(renderBuiltUrl("_next/static/chunk.js", {})).toBe("/_next/static/chunk.js?dpl=dpl_123");
+  });
+
+  it.each([
+    { assetPrefix: "/cdn" },
+    { assetPrefix: "https://cdn.example.com", basePath: "/docs" },
+    { deploymentId: "dpl_123" },
+  ])("defers public/ files to Vite's base URL (%o)", async (nextConfig) => {
+    const plugins = vinext({ nextConfig: () => nextConfig }) as any[];
+    const configPlugin = plugins.find((plugin) => plugin.name === "vinext:config");
+    const config = await configPlugin.config(
+      { root: APP_FIXTURE_DIR, plugins: [] },
+      { command: "build", mode: "production" },
+    );
+    const renderBuiltUrl = config.experimental?.renderBuiltUrl;
+
+    expect(renderBuiltUrl).toBeTypeOf("function");
+    for (const hostType of ["css", "js", "html"] as const) {
+      // `undefined` makes Vite fall back to `base + url`, so public/ files
+      // stay under basePath with no assetPrefix, `_next/static` or `?dpl=`.
+      expect(
+        renderBuiltUrl("icon.svg", { type: "public", hostType, hostId: "x", ssr: false }),
+      ).toBeUndefined();
+    }
   });
 
   it.each(["array", "factory"] as const)(
@@ -416,6 +488,29 @@ describe("resolveAppRouterAssetPath", () => {
   });
 });
 
+describe("resolveServiceWorkerAssetPath", () => {
+  it("serves compiled service workers from their basePath location", () => {
+    expect(resolveServiceWorkerAssetPath("/_next/static/service-worker/sw.js", "")).toBe(
+      "/_next/static/service-worker/sw.js",
+    );
+    expect(resolveServiceWorkerAssetPath("/base/_next/static/service-worker/sw.js", "/base")).toBe(
+      "/base/_next/static/service-worker/sw.js",
+    );
+    expect(resolveServiceWorkerAssetPath("/_next/static/service-worker/sw.js", "/base")).toBeNull();
+    expect(resolveServiceWorkerAssetPath("/base/_next/static/chunk.js", "/base")).toBeNull();
+  });
+
+  it("keeps basePath where an absolute assetPrefix with the same pathname strips it", () => {
+    // The prod server tries this lookup first: the asset prefix lookup would
+    // strip `/base`, but the worker is written below it.
+    const pathname = "/base/_next/static/service-worker/sw.js";
+    expect(resolveAppRouterAssetPath(pathname, "/base", "https://cdn.example.com/base")).toBe(
+      "/_next/static/service-worker/sw.js",
+    );
+    expect(resolveServiceWorkerAssetPath(pathname, "/base")).toBe(pathname);
+  });
+});
+
 describe("isNextStaticPath", () => {
   it("matches `/_next/static/*` at the root", () => {
     expect(isNextStaticPath("/_next/static/foo-abc.js", "", "")).toBe(true);
@@ -522,6 +617,30 @@ function directoryContainsFileWithExtension(dir: string, extension: string): boo
   return false;
 }
 
+/**
+ * Return the `url(...)` emitted for `url(/heart-mask.svg)` in
+ * `app/asset-prefix-public-css/public-css.css`. The file lives in `public/`,
+ * so Next.js never applies `assetPrefix` (or `_next/static`, or `?dpl=`) to it.
+ */
+function findPublicCssMaskUrl(clientDir: string): string {
+  const cssFiles: string[] = [];
+  const collect = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const entryPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) collect(entryPath);
+      else if (entry.isFile() && entry.name.endsWith(".css")) cssFiles.push(entryPath);
+    }
+  };
+  collect(clientDir);
+  for (const file of cssFiles) {
+    const css = fs.readFileSync(file, "utf8");
+    if (!css.includes(".public-css-mask")) continue;
+    const match = css.match(/url\(\s*["']?([^"')]*heart-mask\.svg[^"')]*)["']?\s*\)/);
+    if (match) return match[1];
+  }
+  throw new Error(`no built CSS under ${clientDir} references heart-mask.svg`);
+}
+
 // Pages Router build pipeline — server then client. Matches the pattern
 // in tests/pages-router.test.ts for the SSR-manifest basePath test.
 async function buildInlinePagesApp(root: string): Promise<string> {
@@ -565,7 +684,12 @@ describe("assetPrefix end-to-end build", () => {
 
   // Ported from Next.js: test/production/deployment-id-handling/deployment-id-handling.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/production/deployment-id-handling/deployment-id-handling.test.ts
-  it("deployment ID: keeps native ESM URLs on one module identity", async () => {
+  // Next 16 under Turbopack versions every `/_next/static` request, chunks
+  // and dynamic imports included (#3437). Native ESM keys a module by its full
+  // URL, so the same `?dpl=` has to reach every place a chunk is named: the
+  // imports between chunks, `__vite__mapDeps`, and the HTML tags. Otherwise
+  // one chunk runs twice, once per URL.
+  it("deployment ID: versions every chunk URL and loads no chunk under two URLs", async () => {
     const built = await buildFixtureWithConfig(`deploymentId: "dpl_123",`, register);
     const clientDir = path.join(built.outDir, "client");
     const builtFiles: string[] = [];
@@ -578,9 +702,34 @@ describe("assetPrefix end-to-end build", () => {
       }
     };
     collectFiles(clientDir);
-    for (const file of builtFiles.filter((file) => /\.[cm]?js$/.test(file))) {
-      expect(fs.readFileSync(file, "utf8"), file).not.toContain("?dpl=dpl_123");
+
+    // Every URL each built chunk is reached under, keyed by its path.
+    const urlsByChunk = new Map<string, Set<string>>();
+    const recordChunkUrl = (url: URL) => {
+      const urls = urlsByChunk.get(url.pathname) ?? new Set<string>();
+      urls.add(url.pathname + url.search);
+      urlsByChunk.set(url.pathname, urls);
+    };
+    const origin = "http://vinext.test";
+    const chunkSpecifierRe =
+      /["'`]((?:\.{1,2}\/|\/_next\/static\/)[^"'`\s?]*?\.js)(\?[^"'`\s]*)?["'`]/g;
+    let chunkSpecifiers = 0;
+    for (const file of builtFiles.filter((name) => name.endsWith(".js"))) {
+      const fileUrl = new URL(
+        "/" + path.relative(clientDir, file).split(path.sep).join("/"),
+        origin,
+      );
+      for (const match of fs.readFileSync(file, "utf8").matchAll(chunkSpecifierRe)) {
+        const target = new URL(match[1] + (match[2] ?? ""), fileUrl);
+        if (!fs.existsSync(path.join(clientDir, target.pathname))) continue;
+        chunkSpecifiers++;
+        expect(match[2], `${match[1]} in ${path.relative(clientDir, file)}`).toBe("?dpl=dpl_123");
+        recordChunkUrl(target);
+      }
     }
+    expect(chunkSpecifiers).toBeGreaterThan(0);
+    // public/ files are not versioned build assets.
+    expect(findPublicCssMaskUrl(clientDir)).toBe("/heart-mask.svg");
 
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
     const { server } = await startProdServer({
@@ -601,9 +750,20 @@ describe("assetPrefix end-to-end build", () => {
       expect(assetUrls.length).toBeGreaterThan(0);
       const bootstrapModuleUrl = html.match(/<script[^>]+type="module"[^>]+src="([^"]+)"/)?.[1];
       expect(bootstrapModuleUrl).toBeDefined();
-      expect(bootstrapModuleUrl).not.toContain("dpl=");
-      for (const assetUrl of assetUrls.filter((url) => /\.js(?:[?#]|$)/.test(url))) {
-        expect(assetUrl).not.toContain("dpl=");
+      expect(bootstrapModuleUrl).toContain("?dpl=dpl_123");
+      for (const assetUrl of assetUrls.filter((url) => /\.(?:js|css)(?:[?#]|$)/.test(url))) {
+        expect(assetUrl).toContain("dpl=dpl_123");
+        if (/\.js(?:[?#]|$)/.test(assetUrl)) recordChunkUrl(new URL(assetUrl, origin));
+      }
+      // The RSC payload names client reference chunks by URL as well.
+      const flightChunkUrls = Array.from(
+        html.matchAll(/(\/_next\/static\/[^"'\\\s]+?\.js(?:\?dpl=[\w-]+)?)/g),
+        (match) => match[1],
+      );
+      for (const chunkUrl of flightChunkUrls) recordChunkUrl(new URL(chunkUrl, origin));
+
+      for (const [chunk, urls] of urlsByChunk) {
+        expect([...urls], chunk).toEqual([`${chunk}?dpl=dpl_123`]);
       }
     } finally {
       server.close();
@@ -675,6 +835,13 @@ describe("assetPrefix end-to-end build", () => {
       const bundleRes = await fetch(`${baseUrl}${bootstrapMatch![1]}`);
       expect(bundleRes.status).toBe(200);
       expect(bundleRes.headers.get("content-type")).toContain("javascript");
+
+      // CSS references to public/ files keep their public URL, which the
+      // server actually serves, instead of a non-existent _next/static path.
+      const publicCssUrl = findPublicCssMaskUrl(path.join(built.outDir, "client"));
+      expect(publicCssUrl).toBe("/heart-mask.svg");
+      const publicRes = await fetch(`${baseUrl}${publicCssUrl}`);
+      expect(publicRes.status).toBe(200);
     } finally {
       server.close();
     }
@@ -709,6 +876,9 @@ describe("assetPrefix end-to-end build", () => {
 
       // No emitted asset URL should leak the historical /assets/ default.
       expect(html).not.toMatch(/<script[^>]+src="\/assets\//);
+
+      // public/ files are served by the deployment, not the CDN prefix.
+      expect(findPublicCssMaskUrl(path.join(built.outDir, "client"))).toBe("/heart-mask.svg");
     } finally {
       server.close();
     }
@@ -749,6 +919,12 @@ describe("assetPrefix end-to-end build", () => {
       // Fetching the asset URL succeeds (no basePath redirect).
       const bundleRes = await fetch(`${baseUrl}${bootstrapMatch![1]}`);
       expect(bundleRes.status).toBe(200);
+
+      // public/ files are served under basePath, never under assetPrefix.
+      const publicCssUrl = findPublicCssMaskUrl(path.join(built.outDir, "client"));
+      expect(publicCssUrl).toBe("/app/heart-mask.svg");
+      const publicRes = await fetch(`${baseUrl}${publicCssUrl}`);
+      expect(publicRes.status).toBe(200);
     } finally {
       server.close();
     }
@@ -800,6 +976,12 @@ describe("assetPrefix end-to-end build", () => {
       const bundleRes = await fetch(`${baseUrl}${bootstrapMatch![1]}`);
       expect(bundleRes.status).toBe(200);
       expect(bundleRes.headers.get("content-type")).toContain("javascript");
+
+      // The basePath fallback for assetPrefix must not move public/ files.
+      const publicCssUrl = findPublicCssMaskUrl(path.join(built.outDir, "client"));
+      expect(publicCssUrl).toBe("/app/heart-mask.svg");
+      const publicRes = await fetch(`${baseUrl}${publicCssUrl}`);
+      expect(publicRes.status).toBe(200);
     } finally {
       server.close();
     }

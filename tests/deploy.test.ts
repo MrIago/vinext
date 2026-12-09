@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vite-plus/test";
 import fs from "node:fs";
 import path from "node:path";
@@ -39,6 +40,7 @@ import {
   detectPackageManagerName,
   detectProject,
   findInNodeModules,
+  formatCloudflareViteEnvironmentError,
   formatMissingCloudflarePluginError,
   getMissingDeps,
   hasWranglerConfig,
@@ -63,6 +65,7 @@ import {
   readPagesResponseStageEntrySource,
   readPagesRouterEntrySource,
   readPagesSingleEntrySource,
+  readWorkerImageOptimizationSource,
 } from "./worker-entry-source.js";
 import { scanPublicFileRoutes } from "../packages/vinext/src/utils/public-routes.js";
 import { isUnknownRecord } from "../packages/vinext/src/utils/record.js";
@@ -83,7 +86,10 @@ import {
   mergeHeaders,
   resolveStaticAssetSignal,
 } from "../packages/vinext/src/server/worker-utils.js";
-import { createStaticFileSignal } from "../packages/vinext/src/server/request-pipeline.js";
+import {
+  createStaticFileSignal,
+  resolvePublicFileRoute,
+} from "../packages/vinext/src/server/request-pipeline.js";
 import { domainCandidates, parseWranglerConfig } from "../packages/cloudflare/src/tpr.js";
 import {
   parseCdnWarmupDeploymentUrl,
@@ -717,6 +723,12 @@ describe("cf Build Output deployment", () => {
     expect(resolveViteBuildMode("wrangler", "staging")).toBe("production");
   });
 
+  it("builds Wrangler projects in the --mode Vite mode, independent of the Wrangler environment", () => {
+    expect(resolveViteBuildMode("wrangler", "staging", "staging")).toBe("staging");
+    expect(resolveViteBuildMode("wrangler", undefined, "qa")).toBe("qa");
+    expect(resolveViteBuildMode("wrangler", "staging", undefined)).toBe("production");
+  });
+
   it("selects cf for typed Cloudflare configs and Wrangler for legacy configs", () => {
     expect(resolveDeploymentTool(tmpDir)).toBe("wrangler");
     writeFile(tmpDir, "wrangler.jsonc", "{}");
@@ -1315,6 +1327,22 @@ describe("parseDeployArgs", () => {
     expect(parsed.skipBuild).toBe(true);
     expect(parsed.dryRun).toBe(true);
     expect(parsed.verbose).toBe(true);
+  });
+
+  it("parses --mode for Wrangler deploys and rejects an empty mode", () => {
+    expect(parseDeployArgs([]).mode).toBeUndefined();
+    expect(parseDeployArgs(["--env", "staging", "--mode", "staging"])).toMatchObject({
+      env: "staging",
+      mode: "staging",
+    });
+    expect(() => parseDeployArgs(["--mode="])).toThrow("--mode requires a non-empty value.");
+    expect(() => parseDeployArgs(["--mode", " "])).toThrow("--mode requires a non-empty value.");
+  });
+
+  it("documents --mode only for Wrangler config projects", () => {
+    expect(formatDeployHelp("wrangler")).toContain("--mode <mode>");
+    expect(formatDeployHelp("wrangler")).toContain("deploy --env staging --mode staging");
+    expect(formatDeployHelp("cf")).not.toContain("--mode");
   });
 
   it("offers the Wrangler-only --name and --config flags only for Wrangler config projects", () => {
@@ -2333,7 +2361,10 @@ describe("readPagesRouterEntrySource", () => {
   it("includes image optimization handler", () => {
     const content = readPagesRouterEntrySource();
     expect(content).toContain("isImageOptimizationPath");
-    expect(content).toContain("handleConfiguredImageOptimization");
+    // The Worker helper runs the configured optimizer, fetching an allowed
+    // remote source as Next.js' default loader does (67ed4227b).
+    expect(content).toContain("handleWorkerImageOptimization(");
+    expect(readWorkerImageOptimizationSource()).toContain("handleConfiguredImageOptimization(");
     expect(content).toContain("registerConfiguredImageOptimizer(env)");
   });
 
@@ -2353,7 +2384,8 @@ describe("readPagesRouterEntrySource", () => {
 
   it("delegates image transforms to the configured adapter", () => {
     const content = readPagesRouterEntrySource();
-    expect(content).toContain("handleConfiguredImageOptimization(");
+    expect(content).toContain("handleWorkerImageOptimization(");
+    expect(readWorkerImageOptimizationSource()).toContain("handleConfiguredImageOptimization(");
     expect(content).toContain("assets.fetch(");
     expect(content).not.toContain("env.IMAGES");
   });
@@ -2425,6 +2457,24 @@ describe("readPagesRouterEntrySource", () => {
     // Response takes precedence for non-Set-Cookie headers
     expect(merged.headers.get("content-type")).toBe("text/html");
     // Middleware-only headers are preserved
+    expect(merged.headers.get("x-custom")).toBe("from-middleware");
+  });
+
+  it("mergeHeaders drops x-middleware-set-cookie and keeps Set-Cookie", () => {
+    const response = new Response("body", {
+      headers: [
+        ["set-cookie", "resp=1; Path=/"],
+        ["x-middleware-set-cookie", "resp=1; Path=/"],
+      ],
+    });
+    const merged = mergeHeaders(response, {
+      "set-cookie": ["mw=1; Path=/"],
+      "x-middleware-set-cookie": "mw=1; Path=/",
+      "x-custom": "from-middleware",
+    });
+
+    expect(merged.headers.get("x-middleware-set-cookie")).toBeNull();
+    expect(merged.headers.getSetCookie()).toEqual(["mw=1; Path=/", "resp=1; Path=/"]);
     expect(merged.headers.get("x-custom")).toBe("from-middleware");
   });
 
@@ -2688,11 +2738,41 @@ describe("readPagesRouterEntrySource", () => {
     expect(Object.fromEntries(assetRequest.headers)).toEqual(Object.fromEntries(source.headers));
   });
 
-  it("keeps a ? or # in a public file's name in the asset path", () => {
-    const source = new Request("https://example.com/a%23b.txt?x=1");
+  // Verified against Next.js 16.2.7 `next start` (webpack and Turbopack): the
+  // request pathname decoded once names the file, so /a%2520b.txt serves
+  // public/a%20b.txt, never public/a b.txt.
+  it("fetches the public file a request pathname decodes to once", async () => {
+    const files = ["/a b.txt", "/a%20b.txt", "/a#b.txt", "/a%23b.txt", "/a?b.txt", "/100%.txt"];
+    const publicFiles = new Set(files.map(publicFileRouteKey));
+    const assetUrlFor = async (pathname: string) => {
+      const request = new Request(`https://example.com${pathname}?x=1`);
+      const signal = resolvePublicFileRoute({
+        pathname: new URL(request.url).pathname,
+        middlewareContext: { headers: null, status: null },
+        publicFiles,
+        request,
+      });
+      let assetUrl: string | null = null;
+      await resolveStaticAssetSignal(signal!, {
+        async fetchAsset(assetPath) {
+          assetUrl = createStaticAssetRequest(assetPath, request).url;
+          return new Response("asset");
+        },
+      });
+      return assetUrl;
+    };
 
-    expect(createStaticAssetRequest("/a#b.txt", source).url).toBe("https://example.com/a%23b.txt");
-    expect(createStaticAssetRequest("/a?b.txt", source).url).toBe("https://example.com/a%3Fb.txt");
+    // An asset binding decodes the URL pathname once to the file's name.
+    expect(await assetUrlFor("/a%20b.txt")).toBe("https://example.com/a%20b.txt");
+    expect(await assetUrlFor("/a%2520b.txt")).toBe("https://example.com/a%2520b.txt");
+    expect(await assetUrlFor("/a%23b.txt")).toBe("https://example.com/a%23b.txt");
+    expect(await assetUrlFor("/a%2523b.txt")).toBe("https://example.com/a%2523b.txt");
+    // public/a%23b.txt shares its route key with a missing public/a%2523b.txt,
+    // so this alias asks for that missing file, never for public/a%23b.txt.
+    expect(await assetUrlFor("/a%252523b.txt")).toBe("https://example.com/a%252523b.txt");
+    expect(await assetUrlFor("/x/..//a%20b.txt")).toBe("https://example.com/a%20b.txt");
+    expect(await assetUrlFor("/a%3Fb.txt")).toBe("https://example.com/a%3Fb.txt");
+    expect(await assetUrlFor("/100%25.txt")).toBe("https://example.com/100%25.txt");
   });
 
   it("retargets Worker assets with middleware's request header overrides", () => {
@@ -3441,6 +3521,73 @@ module.exports = { plugins: [cloudflare()] };
     expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
   });
 
+  it("returns true for an ESM namespace import", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import * as CloudflareVitePlugin from "@cloudflare/vite-plugin";
+import vinext from "vinext";
+import * as Vite from "vite";
+
+export default Vite.defineConfig({
+  plugins: [
+    vinext(),
+    CloudflareVitePlugin.cloudflare({
+      viteEnvironment: { childEnvironments: ["ssr"], name: "rsc" },
+    }),
+  ],
+});
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
+  });
+
+  it("returns true for a namespace import preceded by a type-only import", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import type { PluginConfig } from "@cloudflare/vite-plugin";
+import * as CloudflareVitePlugin from "@cloudflare/vite-plugin";
+const cfg: PluginConfig = {};
+export default { plugins: [CloudflareVitePlugin.cloudflare(cfg)] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
+  });
+
+  it("returns true for a CommonJS namespace require", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.cjs",
+      `const CloudflareVitePlugin = require("@cloudflare/vite-plugin");
+module.exports = { plugins: [CloudflareVitePlugin.cloudflare()] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
+  });
+
+  it("returns false for a type-only namespace import or unused namespace import", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import type * as CloudflareVitePlugin from "@cloudflare/vite-plugin";
+const cloudflare = () => null;
+export default { plugins: [cloudflare()] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(false);
+
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import * as CloudflareVitePlugin from "@cloudflare/vite-plugin";
+const cloudflare = () => null;
+export default { plugins: [cloudflare()] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(false);
+  });
+
   it.each(["cjs", "mts", "cts"])("detects a cache adapter in vite.config.%s", (extension) => {
     writeFile(
       tmpDir,
@@ -3496,6 +3643,58 @@ export default { plugins: [cloudflare()] };
   it("returns false when no vite config file exists", () => {
     // tmpDir has no vite config
     expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(false);
+  });
+
+  // The config is read as an AST: a `//` inside a string is not a comment, and
+  // text that only looks like a call is not one.
+  it("reads the call past a string that contains //", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import { cloudflare } from "@cloudflare/vite-plugin";
+const cdn = "//cdn.example.com"; export default { plugins: [cloudflare({ configPath: "./wrangler.jsonc" })] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
+  });
+
+  it("does not count a call written inside a string", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import { cloudflare } from "@cloudflare/vite-plugin";
+const hint = "add cloudflare() to plugins";
+export default { plugins: [] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(false);
+  });
+
+  it("detects default imports and inline requires of the plugin", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import CloudflarePlugin from "@cloudflare/vite-plugin";
+export default { plugins: [CloudflarePlugin["cloudflare"]()] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
+
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `module.exports = { plugins: [require("@cloudflare/vite-plugin").cloudflare()] };\n`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
+  });
+
+  it("reports a config that does not parse instead of calling it plugin-less", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import { cloudflare } from "@cloudflare/vite-plugin";\nexport default { plugins: [cloudflare() };\n`,
+    );
+    expect(() => viteConfigHasCloudflarePlugin(tmpDir)).toThrow(/Could not parse vite\.config\.ts/);
   });
 });
 
@@ -3577,6 +3776,24 @@ describe("formatMissingCloudflarePluginError", () => {
   });
 });
 
+describe("formatCloudflareViteEnvironmentError", () => {
+  it("names the environment cloudflare() picked and the exact fix", () => {
+    const msg = formatCloudflareViteEnvironmentError({
+      workerEnvironments: ["my_app"],
+      configFile: "/project/vite.config.ts",
+    });
+    expect(msg).toMatch(/^\[vinext\] /);
+    expect(msg).toContain('"my_app" environment, not "rsc"');
+    expect(msg).toContain("/project/vite.config.ts");
+    expect(msg).toContain('viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] }');
+  });
+
+  it("falls back to 'your Vite config' without a configFile", () => {
+    const msg = formatCloudflareViteEnvironmentError({ workerEnvironments: [] });
+    expect(msg).toContain("your Vite config");
+  });
+});
+
 // ─── ensureESModule ──────────────────────────────────────────────────────────
 
 describe("ensureESModule", () => {
@@ -3644,6 +3861,36 @@ describe("renameCJSConfigs", () => {
 
     const renamed = renameCJSConfigs(tmpDir);
     expect(renamed).toEqual([["tailwind.config.js", "tailwind.config.cjs"]]);
+  });
+
+  // Next.js loads next.config.js as an ES module once the package is one, and
+  // reads no next.config.cjs, so a CommonJS config moves there behind a
+  // next.config.mjs that loads it. Next.js's harness failed on the CommonJS
+  // configs of on-demand-prerender-error-boundary, compression, use-offline
+  // and concurrent-router-queue after vinext init.
+  it("keeps a CommonJS next.config.js loadable behind a next.config.mjs", async () => {
+    writeFile(tmpDir, "package.json", JSON.stringify({ type: "module" }));
+    writeFile(
+      tmpDir,
+      "next.config.js",
+      `const path = require("node:path");\nmodule.exports = { distDir: path.join("build") };`,
+    );
+
+    const renamed = renameCJSConfigs(tmpDir);
+    expect(renamed).toEqual([["next.config.js", "next.config.cjs"]]);
+    expect(fs.existsSync(path.join(tmpDir, "next.config.js"))).toBe(false);
+    const config = await import(pathToFileURL(path.join(tmpDir, "next.config.mjs")).href);
+    expect(config.default).toEqual({ distDir: "build" });
+  });
+
+  it("leaves an ES module or an already-split next.config alone", () => {
+    writeFile(tmpDir, "next.config.js", "export default { reactStrictMode: true };");
+    expect(renameCJSConfigs(tmpDir)).toEqual([]);
+
+    writeFile(tmpDir, "next.config.js", "module.exports = {};");
+    writeFile(tmpDir, "next.config.mjs", "export default {};");
+    expect(renameCJSConfigs(tmpDir)).toEqual([]);
+    expect(fs.existsSync(path.join(tmpDir, "next.config.js"))).toBe(true);
   });
 
   it("does not rename ESM config files", () => {

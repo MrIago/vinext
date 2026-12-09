@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createBuilder } from "vite";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { VINEXT_BUILD_LIFECYCLE_CONFIG } from "../packages/vinext/src/build/lifecycle.js";
+import { linkWorkspaceNodeModules } from "./link-workspace-node-modules.js";
 import { packageBin } from "./package-bin.js";
 
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
@@ -29,11 +30,8 @@ function createHybridProject(configFile = "vite.config.ts"): string {
     fs.mkdtempSync(path.join(os.tmpdir(), "vinext-vite-command-contract-")),
   );
   temporaryProjects.push(root);
-  fs.symlinkSync(
-    path.resolve(import.meta.dirname, "../node_modules"),
-    path.join(root, "node_modules"),
-    "junction",
-  );
+  // The pages use `process.env`, typed by the vinext types next-env.d.ts loads.
+  linkWorkspaceNodeModules(root);
   write(root, "package.json", '{"type":"module"}\n');
   write(
     root,
@@ -152,6 +150,13 @@ export default {};
   );
   write(root, ".env", "FROM_DOTENV=config-time-dotenv\n");
   write(root, "contract-value.ts", 'export const aliasMarker = "top-level-alias-ran";\n');
+  // The build type checks the app, like `next build`: a Vite alias needs its
+  // module typed, as a webpack alias does in a Next.js app.
+  write(
+    root,
+    "virtual-modules.d.ts",
+    'declare module "virtual:contract-value" {\n  export const aliasMarker: string;\n}\n',
+  );
   write(
     root,
     "app/layout.tsx",
@@ -450,8 +455,13 @@ export default { plugins: [vinext()] };
     expect(buildId).toMatch(/^[0-9a-f-]{36}$/);
     expect(fs.existsSync(path.join(root, "dist/client/_next/static", buildId))).toBe(true);
     const serverEntry = fs.readFileSync(path.join(root, "dist/server/entry.js"), "utf-8");
-    expect(serverEntry).toContain(buildId);
+    // The entry reads per-build values from one fixed-name module (#5140).
+    expect(serverEntry).not.toContain(buildId);
+    expect(serverEntry).toContain("./__vinext_build_values.js");
     expect(serverEntry).not.toContain("process.env.__VINEXT_REVALIDATE_SECRET");
+    expect(
+      fs.readFileSync(path.join(root, "dist/server/__vinext_build_values.js"), "utf-8"),
+    ).toContain(buildId);
   }, 120_000);
 
   it("lets following config hooks customize the plain Pages SSR environment", () => {

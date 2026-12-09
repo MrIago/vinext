@@ -14,6 +14,7 @@ import { registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
 // @ts-expect-error -- virtual module resolved by vinext
 import { registerConfiguredImageOptimizer } from "virtual:vinext-image-adapters";
 import {
+  APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
   isAppWorkerResponseStageProps,
   type AppWorkerResponseStageProps,
 } from "./app-worker-stages.js";
@@ -28,8 +29,13 @@ import type {
   VinextResponseStageDispatchOptions,
 } from "./multi-stage.js";
 import { withResponseStageCacheability } from "./response-stage-cacheability.js";
+import { VINEXT_PAGES_NO_FALLBACK_HEADER } from "./headers.js";
 import { attachRequestCfMetadata } from "./request-pipeline.js";
-import { serializeResponseStageLinkProvenance } from "./app-response-header-provenance.js";
+import { withCloudflarePlatform } from "./worker-cloudflare-platform.js";
+import {
+  serializeResponseStageLinkProvenance,
+  serializeResponseStageRouteHandlerCachePolicy,
+} from "./app-response-header-provenance.js";
 import {
   attachFrameworkRequestError,
   attachFrameworkRequestRoute,
@@ -65,13 +71,23 @@ export async function invokeCacheFunction(
     rootParams: invocation.rootParams,
   });
   // Like Next.js, which restores the work store before regenerating a cache
-  // entry, the replay runs in the work store scope.
-  await runWithRequestContext(context, () =>
-    runInWorkStoreScope(() => invokeRegisteredCacheFunction(invocation, loadServerAction)),
+  // entry, the replay runs in the work store scope. A replay has no request,
+  // so getCloudflareContext() gives it the bindings and ctx with `cf`
+  // undefined, as OpenNext's does anywhere inside its Worker
+  // (@opennextjs/cloudflare, src/api/cloudflare-context.ts).
+  await withCloudflarePlatform(
+    undefined,
+    env,
+    platformCtx,
+    () =>
+      runWithRequestContext(context, () =>
+        runInWorkStoreScope(() => invokeRegisteredCacheFunction(invocation, loadServerAction)),
+      ),
+    "node",
   );
 }
 
-export async function handleResponseStage(
+export function handleResponseStage(
   request: Request,
   env: AppResponseStageEnv | undefined,
   platformCtx: ExecutionContextLike | undefined,
@@ -79,6 +95,38 @@ export async function handleResponseStage(
   dispatchRequestStage: VinextRequestStageTransport,
   options: VinextResponseStageDispatchOptions = { cache: "bypass" },
 ): Promise<Response> {
+  // The adapter restored the client's `cf` on this request, so
+  // getCloudflareContext() in the render reads it as a single-stage Worker's does.
+  return withCloudflarePlatform(
+    request,
+    env,
+    platformCtx,
+    () => renderResponseStage(request, env, platformCtx, props, dispatchRequestStage, options),
+    "node",
+  );
+}
+
+async function renderResponseStage(
+  request: Request,
+  env: AppResponseStageEnv | undefined,
+  platformCtx: ExecutionContextLike | undefined,
+  props: AppWorkerResponseStageProps,
+  dispatchRequestStage: VinextRequestStageTransport,
+  options: VinextResponseStageDispatchOptions,
+): Promise<Response> {
+  // Props from another build or protocol, such as a stored replay that
+  // outlived its deploy, are incompatible rather than invalid: check them
+  // before this protocol's shape.
+  const stage: unknown = props;
+  if (
+    stage &&
+    typeof stage === "object" &&
+    typeof Reflect.get(stage, "protocolVersion") === "number" &&
+    (Reflect.get(stage, "protocolVersion") !== APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION ||
+      Reflect.get(stage, "buildId") !== (process.env.__VINEXT_BUILD_ID ?? null))
+  ) {
+    return new Response("Incompatible vinext App response stage", { status: 409 });
+  }
   if (!isAppWorkerResponseStageProps(props)) {
     return new Response("Invalid vinext App response stage", { status: 400 });
   }
@@ -87,10 +135,6 @@ export async function handleResponseStage(
   }
   if (props.requestOrigin !== new URL(request.url).origin) {
     return new Response("Invalid vinext App response stage", { status: 400 });
-  }
-  const currentBuildId = process.env.__VINEXT_BUILD_ID ?? null;
-  if (props.buildId !== currentBuildId) {
-    return new Response("Incompatible vinext App response stage", { status: 409 });
   }
   await __ensureInstrumentation(platformCtx);
   if (props.kind === "app-full-request" && props.prerenderDiscovery) {
@@ -120,6 +164,13 @@ export async function handleResponseStage(
       rawManifest: __cacheabilityManifest,
       recomposesRequestScopedHeaders: props.kind === "app-page" && props.isRscRequest,
       keepsParamsHeader: props.kind === "app-page" && props.interceptionContext !== null,
+      // A Pages `fallback: false` rejection goes back to the request stage,
+      // which routes on; only the route that answers is admitted or probed.
+      isInternalTransport:
+        props.kind === "hybrid-pages" && props.noFallbackRoutes
+          ? (rendered) =>
+              rendered.status === 404 && rendered.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)
+          : undefined,
       registerCacheAdapters: () => registerConfiguredCacheAdapters(env),
       request,
       representation: props.cacheability.representation,
@@ -178,7 +229,9 @@ export async function handleResponseStage(
       const render = () =>
         rscHandler.handleResponseStage(request, cacheabilityContext, props, options);
       return serializeResponseStageLinkProvenance(
-        await runWithExecutionContext(cacheabilityContext, render),
+        serializeResponseStageRouteHandlerCachePolicy(
+          await runWithExecutionContext(cacheabilityContext, render),
+        ),
       );
     },
   );

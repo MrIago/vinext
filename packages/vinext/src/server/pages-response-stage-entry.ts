@@ -2,9 +2,11 @@
 
 import { runWithExecutionContext, type ExecutionContextLike } from "vinext/shims/request-context";
 import { createWorkerRevalidationContext } from "./worker-revalidation-context.js";
+import { withCloudflarePlatform } from "./worker-cloudflare-platform.js";
 import {
   isPagesResponseStageProps,
   PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER,
+  PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
   type WorkerResponseStageProps,
 } from "./worker-stages.js";
 import type {
@@ -12,6 +14,7 @@ import type {
   VinextResponseStageDispatchOptions,
 } from "./multi-stage.js";
 import { withResponseStageCacheability } from "./response-stage-cacheability.js";
+import { VINEXT_PAGES_NO_FALLBACK_HEADER } from "./headers.js";
 import {
   applyResponseStagePolicyHeaders,
   stripInheritedResponseStageCookies,
@@ -82,11 +85,21 @@ export async function renderPagesResponse(
   dispatchRequestStage?: VinextRequestStageTransport,
   dispatchOptions: VinextResponseStageDispatchOptions = { cache: "bypass" },
 ): Promise<Response> {
+  // Props from another build or protocol, such as a stored replay that
+  // outlived its deploy, are incompatible rather than invalid: check them
+  // before this protocol's shape.
+  const stage: unknown = props;
+  if (
+    stage &&
+    typeof stage === "object" &&
+    typeof Reflect.get(stage, "protocolVersion") === "number" &&
+    (Reflect.get(stage, "protocolVersion") !== PAGES_RESPONSE_STAGE_PROTOCOL_VERSION ||
+      Reflect.get(stage, "buildId") !== pagesEntry.buildId)
+  ) {
+    return new Response("Vinext Pages response stage deployment mismatch", { status: 409 });
+  }
   if (!isPagesResponseStageProps(props)) {
     return new Response("Invalid vinext Pages response stage", { status: 400 });
-  }
-  if (props.buildId !== pagesEntry.buildId) {
-    return new Response("Vinext Pages response stage deployment mismatch", { status: 409 });
   }
   if (props.requestHost !== new URL(request.url).host) {
     return new Response("Invalid vinext Pages response stage", { status: 400 });
@@ -124,7 +137,13 @@ export async function renderPagesResponse(
   let runtimeDataKind: RuntimePagesDataKind | undefined;
   const runtimeDataKindIsRequestTime = (): boolean => {
     if (props.kind !== "pages-page") return false;
-    runtimeDataKind ??= pagesEntry.getRuntimePageDataKind(props.resolvedUrl, request);
+    // A render past a rejecting `fallback: false` page owns its policy.
+    const excluded = props.renderOptions?.noFallbackRoutes;
+    runtimeDataKind ??= pagesEntry.getRuntimePageDataKind(
+      props.resolvedUrl,
+      request,
+      excluded?.length ? new Set(excluded) : undefined,
+    );
     return runtimeDataKind === "server" || runtimeDataKind === "initial";
   };
   const render = async (cacheabilityContext: ExecutionContextLike): Promise<Response> => {
@@ -141,6 +160,9 @@ export async function renderPagesResponse(
         handleAppPrerenderEndpoint(request, {
           isPrerenderEnabled: () => true,
           loadPagesRoutes: async () => pagesEntry.pageRoutes,
+          // The build reads the built _app and _error from this stage, the one
+          // that imports user pages, to classify pages the way Next.js does.
+          loadPagesBuildInfo: async () => pagesEntry.__pagesBuildInfo(),
           pathname: new URL(request.url).pathname,
           staticParamsMap: {},
         }),
@@ -160,6 +182,8 @@ export async function renderPagesResponse(
           new URL(request.url).origin,
           cacheabilityContext.hostRuntime ?? "node",
           initialResponseHeaders,
+          undefined,
+          props.middlewareSetCookies,
         );
       });
     }
@@ -184,7 +208,9 @@ export async function renderPagesResponse(
         null,
         cacheabilityContext,
         renderHeaders,
-        props.renderOptions ?? undefined,
+        props.middlewareSetCookies
+          ? { ...props.renderOptions, middlewareSetCookies: props.middlewareSetCookies }
+          : (props.renderOptions ?? undefined),
         initialResponseHeaders,
       ),
     );
@@ -198,6 +224,14 @@ export async function renderPagesResponse(
       context: ctx,
       policyHeaders: props.cacheability.policyHeaders,
       policyHeadersAppliedBeforeRender: true,
+      // The page handler's `fallback: false` rejection goes back to the
+      // request stage, which resumes routing; only the route that answers is
+      // admitted or probed.
+      isInternalTransport:
+        props.kind === "pages-page" && props.renderOptions?.reportNoFallback
+          ? (rendered) =>
+              rendered.status === 404 && rendered.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)
+          : undefined,
       probeMode: props.cacheability.probeMode,
       rawManifest: __cacheabilityManifest,
       registerCacheAdapters: () => registerConfiguredCacheAdapters(env),
@@ -232,5 +266,13 @@ export function handleResponseStage(
   dispatchRequestStage: VinextRequestStageTransport,
   options: VinextResponseStageDispatchOptions,
 ): Promise<Response> {
-  return renderPagesResponse(request, env, ctx, props, undefined, dispatchRequestStage, options);
+  // The adapter restored the client's `cf` on this request, so
+  // getCloudflareContext() in the render reads it as a single-stage Worker's does.
+  return withCloudflarePlatform(
+    request,
+    env,
+    ctx,
+    () => renderPagesResponse(request, env, ctx, props, undefined, dispatchRequestStage, options),
+    "node",
+  );
 }

@@ -44,6 +44,7 @@ import {
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
 import { withResponseStageCacheability } from "../packages/vinext/src/server/response-stage-cacheability.js";
 import { VINEXT_ROUTE_MISS_HEADER } from "../packages/vinext/src/server/headers.js";
+import { hasRouteHandlerCachePolicyHeaders } from "../packages/vinext/src/server/app-response-header-provenance.js";
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 import { after, connection } from "../packages/vinext/src/shims/server.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
@@ -381,6 +382,62 @@ describe("app route handler dispatch", () => {
     expect(clearCount).toBe(1);
   });
 
+  // Ported from Next.js: test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+  // https://github.com/vercel/next.js/pull/102709
+  it("rejects TRACE with 405 on runtimes whose Request can carry it", async () => {
+    // workerd delivers TRACE to the Worker; Node's Request constructor refuses
+    // it, so stand in for a workerd Request.
+    const request = new Request("https://example.com/api/status");
+    Object.defineProperty(request, "method", { value: "TRACE" });
+    let clearCount = 0;
+
+    const response = await dispatchAppRouteHandler({
+      cleanPathname: "/api/status",
+      clearRequestContext() {
+        clearCount += 1;
+      },
+      draftModeSecret: "test-draft-secret",
+      i18n: null,
+      isDevelopment: false,
+      isProduction: true,
+      async isrGet() {
+        throw new Error("TRACE should not read route cache");
+      },
+      isrRouteKey(pathname) {
+        return "route:" + pathname;
+      },
+      async isrSet() {
+        throw new Error("TRACE should not write route cache");
+      },
+      middlewareContext: {
+        headers: new Headers([["x-middleware", "present"]]),
+        status: null,
+      },
+      middlewareRequestHeaders: null,
+      params: {},
+      request,
+      route: {
+        pattern: "/api/status",
+        routeHandler: {
+          GET() {
+            throw new Error("GET should not run for TRACE");
+          },
+        },
+        routeSegments: ["api", "status"],
+      },
+      scheduleBackgroundRegeneration() {
+        throw new Error("TRACE should not schedule regeneration");
+      },
+      searchParams: new URLSearchParams(),
+    });
+
+    expect(response.status).toBe(405);
+    expect(response.headers.get("allow")).toBeNull();
+    expect(response.headers.get("x-middleware")).toBe("present");
+    await expect(response.text()).resolves.toBe("");
+    expect(clearCount).toBe(1);
+  });
+
   it("handles framework-generated OPTIONS responses and unsupported methods at the dispatch boundary", async () => {
     const route = {
       pattern: "/api/demo",
@@ -471,6 +528,61 @@ describe("app route handler dispatch", () => {
     expect(clearCount).toBe(2);
   });
 
+  it("cancels a streaming GET body when answering an auto-implemented HEAD", async () => {
+    // A HEAD request to a route that exports only GET runs GET. The stream it
+    // returns is never sent, so it must be cancelled rather than left with a
+    // producer that keeps running after the HEAD response has completed.
+    const cancel = vi.fn();
+    const route = {
+      pattern: "/api/stream",
+      routeHandler: {
+        dynamic: "force-dynamic",
+        GET() {
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(16).fill(65));
+            },
+            cancel,
+          });
+          return new Response(body, { headers: { "content-type": "text/event-stream" } });
+        },
+      },
+      routeSegments: ["api", "stream"],
+    };
+
+    const response = await dispatchAppRouteHandler({
+      cleanPathname: "/api/stream",
+      clearRequestContext() {},
+      draftModeSecret: "test-draft-secret",
+      i18n: null,
+      isDevelopment: false,
+      isProduction: true,
+      async isrGet() {
+        return null;
+      },
+      isrRouteKey(pathname) {
+        return "route:" + pathname;
+      },
+      async isrSet() {
+        throw new Error("force-dynamic HEAD should not write route cache");
+      },
+      middlewareContext: { headers: null, status: null },
+      middlewareRequestHeaders: null,
+      params: {},
+      request: new Request("https://example.com/api/stream", { method: "HEAD" }),
+      route,
+      scheduleBackgroundRegeneration() {
+        throw new Error("force-dynamic HEAD should not schedule regeneration");
+      },
+      searchParams: new URLSearchParams(),
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("text/event-stream");
+    expect(response.body).toBeNull();
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
   it("reads eligible ISR route handler responses before executing user code", async () => {
     const handlerSpy = vi.fn(() => new Response("should not run"));
     let didClearRequestContext = false;
@@ -521,45 +633,69 @@ describe("app route handler dispatch", () => {
     expect(didClearRequestContext).toBe(true);
   });
 
-  it("keeps route-identity-divergent handlers out of origin and CDN caches", async () => {
-    const isrGet = vi.fn(async () => buildISRCacheEntry(buildCachedRouteValue("victim")));
-    const isrSet = vi.fn();
-    const handlerSpy = vi.fn(
-      () =>
-        new Response("encoded catch-all", {
-          headers: { "Cache-Control": "public, s-maxage=3600" },
-        }),
-    );
+  describe("route-identity-divergent handlers", () => {
+    const dispatchDivergent = (handler: () => Response) => {
+      const isrGet = vi.fn(async () => buildISRCacheEntry(buildCachedRouteValue("victim")));
+      const isrSet = vi.fn();
+      const response = dispatchAppRouteHandler({
+        bypassSharedCache: true,
+        cleanPathname: "/api/about",
+        clearRequestContext() {},
+        draftModeSecret: "test-draft-secret",
+        i18n: null,
+        isDevelopment: false,
+        isProduction: true,
+        isrGet,
+        isrRouteKey: (pathname) => `route:${pathname}`,
+        isrSet,
+        middlewareContext: { headers: null, status: null },
+        middlewareRequestHeaders: null,
+        params: { slug: ["about"] },
+        request: new Request("https://example.com/api/%61bout"),
+        route: {
+          pattern: "/api/:slug+",
+          routeHandler: { GET: handler, revalidate: 3600 },
+          routeSegments: ["api", "[...slug]"],
+        },
+        scheduleBackgroundRegeneration() {},
+        searchParams: new URLSearchParams(),
+      });
+      return { isrGet, isrSet, response };
+    };
 
-    const response = await dispatchAppRouteHandler({
-      bypassSharedCache: true,
-      cleanPathname: "/api/about",
-      clearRequestContext() {},
-      draftModeSecret: "test-draft-secret",
-      i18n: null,
-      isDevelopment: false,
-      isProduction: true,
-      isrGet,
-      isrRouteKey: (pathname) => `route:${pathname}`,
-      isrSet,
-      middlewareContext: { headers: null, status: null },
-      middlewareRequestHeaders: null,
-      params: { slug: ["about"] },
-      request: new Request("https://example.com/api/%61bout"),
-      route: {
-        pattern: "/api/:slug+",
-        routeHandler: { GET: handlerSpy, revalidate: 3600 },
-        routeSegments: ["api", "[...slug]"],
-      },
-      scheduleBackgroundRegeneration() {},
-      searchParams: new URLSearchParams(),
+    it("keeps a handler without its own policy out of origin and CDN caches", async () => {
+      const handlerSpy = vi.fn(() => new Response("encoded catch-all"));
+      const { isrGet, isrSet, response } = dispatchDivergent(handlerSpy);
+      const resolved = await response;
+
+      expect(isrGet).not.toHaveBeenCalled();
+      expect(isrSet).not.toHaveBeenCalled();
+      expect(handlerSpy).toHaveBeenCalledOnce();
+      // Not the route's revalidate policy: shared caches would store it under another identity.
+      expect(resolved.headers.get("Cache-Control")).toContain("no-store");
+      expect(hasRouteHandlerCachePolicyHeaders(resolved.headers)).toBe(false);
+      await expect(resolved.text()).resolves.toBe("encoded catch-all");
     });
 
-    expect(isrGet).not.toHaveBeenCalled();
-    expect(isrSet).not.toHaveBeenCalled();
-    expect(handlerSpy).toHaveBeenCalledOnce();
-    expect(response.headers.get("Cache-Control")).toContain("no-store");
-    await expect(response.text()).resolves.toBe("encoded catch-all");
+    // Like Next.js, whose app-route template (build/templates/app-route.ts)
+    // sends a non-ISR response's headers unchanged: the handler's own policy
+    // reaches the client, and only vinext's ISR cache stays bypassed
+    // (cloudflare/vinext#4745).
+    it.each(["public, max-age=31536000, immutable", "public, s-maxage=3600"])(
+      "sends the handler's own %s unchanged without touching the ISR cache",
+      async (handlerValue) => {
+        const { isrGet, isrSet, response } = dispatchDivergent(
+          () => new Response("encoded catch-all", { headers: { "Cache-Control": handlerValue } }),
+        );
+        const resolved = await response;
+
+        expect(isrGet).not.toHaveBeenCalled();
+        expect(isrSet).not.toHaveBeenCalled();
+        expect(resolved.headers.get("Cache-Control")).toBe(handlerValue);
+        expect(hasRouteHandlerCachePolicyHeaders(resolved.headers)).toBe(true);
+        await expect(resolved.text()).resolves.toBe("encoded catch-all");
+      },
+    );
   });
 
   it("keeps mixed-method handlers out of the normal ISR cache path", async () => {
@@ -688,6 +824,31 @@ describe("app route handler dispatch", () => {
       expect(development.handlerCalls).toEqual([]);
     });
 
+    // Next.js's app-route template answers the dynamicParams 404 before the
+    // forbidden-method 405. On Node, TRACE arrives under its Fetch stand-in.
+    it("answers an unlisted param with 404 before the TRACE 405", async () => {
+      const generateStaticParams = () => [{ slug: "listed" }];
+      const unlisted = dispatchClosedRoute({
+        generateStaticParams,
+        method: "VINEXT-FORBIDDEN-TRACE",
+        params: { slug: "unlisted" },
+        pathname: "/posts/unlisted",
+        pattern: "/posts/:slug",
+      });
+      expect((await unlisted.response).status).toBe(404);
+      expect(unlisted.handlerCalls).toEqual([]);
+
+      const listed = dispatchClosedRoute({
+        generateStaticParams,
+        method: "VINEXT-FORBIDDEN-TRACE",
+        params: { slug: "listed" },
+        pathname: "/posts/listed",
+        pattern: "/posts/:slug",
+      });
+      expect((await listed.response).status).toBe(405);
+      expect(listed.handlerCalls).toEqual([]);
+    });
+
     it("admits a listed param named __proto__", async () => {
       const ownProto = (value: string) =>
         JSON.parse(`{"__proto__":${JSON.stringify(value)}}`) as Record<string, string>;
@@ -785,14 +946,21 @@ describe("app route handler dispatch", () => {
       });
     });
 
+    // Next.js runs a route handler's generator in a generate-static-params
+    // work unit with no root params, so a root param getter fails there.
     it("runs generateStaticParams without the request's root params", async () => {
+      let rootParamError: unknown;
       const result = await runWithRequestContext(
         createRequestContext({ rootParams: { lang: "fr" } }),
         async () => {
           const closed = dispatchClosedRoute({
             async generateStaticParams() {
-              const lang = await getRootParam("lang");
-              return lang ? [{ lang }] : [];
+              try {
+                return [{ lang: await getRootParam("lang") }];
+              } catch (error) {
+                rootParamError = error;
+                return [];
+              }
             },
             params: { lang: "fr" },
             pathname: "/fr/data",
@@ -802,6 +970,9 @@ describe("app route handler dispatch", () => {
         },
       );
       expect(result).toEqual({ status: 404, handlerCalls: [] });
+      expect(String(rootParamError)).toContain(
+        "Route /[lang]/data used `import('next/root-params').lang()` inside `generateStaticParams`, but the `lang` parameter was not provided",
+      );
     });
 
     it("keeps generateStaticParams' fetch state out of the request", async () => {
@@ -919,10 +1090,16 @@ describe("app route handler dispatch", () => {
         }),
       );
       expect(result).toBe(404);
+      // Next.js's revalidate-in-use-cache messages (use-cache-messages.ts).
       expect(errors).toEqual([
-        expect.stringContaining('used "revalidateTag posts" inside `generateStaticParams`'),
-        expect.stringContaining('used "revalidatePath /posts" inside `generateStaticParams`'),
-        expect.stringContaining('used "revalidateTag cached" inside `generateStaticParams`'),
+        'Route "/posts/:slug": `revalidateTag("posts")` can\'t be called inside `generateStaticParams`. Call it from a Server Action or Route Handler instead.\nLearn more: https://nextjs.org/docs/messages/revalidate-in-use-cache',
+        expect.stringContaining(
+          '`revalidatePath("/posts")` can\'t be called inside `generateStaticParams`.',
+        ),
+        // The cached function's work unit is the cache's, as in Next.js.
+        expect.stringContaining(
+          '`revalidateTag("cached")` can\'t be called inside a cached function.',
+        ),
       ]);
     });
 
@@ -1172,7 +1349,7 @@ describe("app route handler dispatch", () => {
         return (await listed.response).status;
       });
       expect(status).toBe(200);
-      expect(outcome).toContain('`connection()` cannot be called inside "use cache"');
+      expect(outcome).toContain('`connection()` can\'t be called inside `"use cache"`');
     });
 
     it('rejects "use cache: private" in generateStaticParams, as Next.js does', async () => {
@@ -1202,7 +1379,9 @@ describe("app route handler dispatch", () => {
         return (await listed.response).status;
       });
       expect(status).toBe(200);
-      expect(outcome).toBe('"use cache: private" cannot be used outside of a request context.');
+      expect(outcome).toBe(
+        'Route "/posts/:slug": `"use cache: private"` needs an active request, so it can\'t be used during `generateStaticParams` or other build-time contexts. Move it to a request-time component or function.\nLearn more: https://nextjs.org/docs/messages/use-cache-private-composition',
+      );
       expect(calls).toBe(1);
     });
 

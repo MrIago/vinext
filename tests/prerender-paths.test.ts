@@ -26,6 +26,26 @@ function writeFile(relativePath: string, content: string): void {
   fs.writeFileSync(fullPath, content, "utf-8");
 }
 
+/**
+ * Answers Pages path discovery as a built Pages server does: the build info
+ * first, its empty page map leaving every page to its source, then `respond`
+ * for each other endpoint. Each call gets a new Response, since a body reads
+ * only once.
+ */
+function mockPagesDiscoveryFetch(respond: () => Response): void {
+  vi.mocked(fetch).mockImplementation(async (input) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (new URL(url).pathname === "/__vinext/prerender/pages-build-info") {
+      return Response.json({
+        customAppGetInitialProps: false,
+        nonStaticErrorPage: false,
+        pages: {},
+      });
+    }
+    return respond();
+  });
+}
+
 describe("prerender path manifest", () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-prerender-paths-test-"));
@@ -99,6 +119,51 @@ describe("prerender path manifest", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // A discovery server that exits on its own after the last response is only
+  // seen once close() has collected its exit, so the check has to come after.
+  it("fails path discovery when the server exited before close() collected it", async () => {
+    writeFile("package.json", JSON.stringify({ type: "module" }));
+    writeFile("dist/server/BUILD_ID", "build-a\n");
+    writeFile("dist/server/RSC_BUILD_ID", "rsc-build-a\n");
+    writeFile("dist/server/index.js", "export default {};\n");
+    writeFile(
+      "app/cached/[slug]/page.tsx",
+      [
+        "export function generateStaticParams() { return [{ slug: 'intro' }]; }",
+        "export default function Page() { return null; }",
+      ].join("\n"),
+    );
+
+    let closed = false;
+    vi.resetModules();
+    vi.doMock("../packages/vinext/src/build/prerender-server-pool.js", () => ({
+      startPrerenderProdServer: async () => ({
+        port: 43210,
+        recordRenderError() {},
+        assertHealthy() {
+          if (closed) throw new Error("render worker exited during close()");
+        },
+        async close() {
+          closed = true;
+        },
+      }),
+    }));
+    try {
+      const { emitPrerenderPathManifest } =
+        await import("../packages/vinext/src/build/prerender-paths.js");
+      await expect(
+        emitPrerenderPathManifest({
+          root: tmpDir,
+          buildIdentity: "response-header",
+          responseVary: "verbatim",
+        }),
+      ).rejects.toThrow("render worker exited during close()");
+    } finally {
+      vi.doUnmock("../packages/vinext/src/build/prerender-server-pool.js");
+      vi.resetModules();
+    }
   });
 
   it("writes concrete warmup paths without rendering page artifacts", async () => {
@@ -1105,6 +1170,7 @@ describe("prerender path manifest", () => {
       "app/blog/[slug]/opengraph-image.tsx",
       "export function generateStaticParams() { return []; }\nexport default function Image() {}",
     );
+    let validateOnlyParams: unknown[] = [{ tag: "news" }];
     const fetchMock = vi.mocked(fetch);
     const defaultFetch = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (input, init) => {
@@ -1137,6 +1203,12 @@ describe("prerender path manifest", () => {
           {
             routePattern: "/feed/(.):id/opengraph-image-abc",
             staticParams: [{ id: "7" }, { id: "a b" }],
+          },
+          // Dynamic config: its params are checked, but no path is warmed.
+          {
+            routePattern: "/tags/:tag/icon",
+            staticParams: validateOnlyParams,
+            validateOnly: true,
           },
         ]);
       }
@@ -1199,6 +1271,28 @@ describe("prerender path manifest", () => {
     expect(new Headers(metadataRequest?.[1]?.headers).get("x-vinext-prerender-secret")).toBe(
       "staged-discovery-secret",
     );
+
+    // Next.js' build (16.2.7, webpack and Turbopack) checks a force-dynamic
+    // route's params too: `A required parameter (tag) was not provided as a
+    // string received number in generateStaticParams for /[tag]/icon`.
+    validateOnlyParams = [{ tag: 1 }];
+    await expect(
+      discoverPrerenderPathManifest({
+        root: tmpDir,
+        pathDiscoveryTarget: { baseUrl: "https://staged.example.workers.dev" },
+      }),
+    ).rejects.toThrow(
+      "Failed to discover warmup path(s) for /tags/:tag/icon: A required parameter (tag) was not provided as a string received number",
+    );
+    // It also builds each path (encodeURIComponent in buildAppStaticPaths)
+    // before the config drops it, so a lone surrogate fails the build.
+    validateOnlyParams = [{ tag: "\uD800" }];
+    await expect(
+      discoverPrerenderPathManifest({
+        root: tmpDir,
+        pathDiscoveryTarget: { baseUrl: "https://staged.example.workers.dev" },
+      }),
+    ).rejects.toThrow("Failed to discover warmup path(s) for /tags/:tag/icon: URI malformed");
   });
 
   it("warms the metadata routes the deployed build serves after the source drops them", async () => {
@@ -1723,8 +1817,10 @@ describe("prerender path manifest", () => {
       ).rejects.toThrow(
         "path discovery returned a redirect (HTTP 307); refusing to follow it with the prerender secret after 3 attempt(s)",
       );
-      // A redirect is retried like the previous Worker's 404, but never followed.
-      expect(discoverySecrets).toEqual(Array(3).fill("pages-discovery-secret"));
+      // A redirect is retried like the previous Worker's 404, but never followed:
+      // three tries at the Pages build info, which then leaves the pages to
+      // their source, and three at getStaticPaths, which fail discovery.
+      expect(discoverySecrets).toEqual(Array(6).fill("pages-discovery-secret"));
       expect(redirectTargetRequests).toEqual([]);
     } finally {
       await Promise.all([close(redirectTarget), close(discoveryHost)]);
@@ -1734,8 +1830,25 @@ describe("prerender path manifest", () => {
   it("discovers binding-backed Pages Router paths from the uploaded Worker", async () => {
     // No Next.js test port applies: staged Worker version overrides and
     // cloudflare:workers bindings are Cloudflare-specific.
-    const remoteFetch = vi.fn<typeof fetch>(async () =>
-      Response.json({ fallback: false, paths: [{ params: { slug: "intro" } }] }),
+    // The uploaded Worker answers the Pages build info, read off the modules it
+    // loaded, before the page's getStaticPaths.
+    const remoteFetch = vi.fn<typeof fetch>(async (input) =>
+      (input instanceof Request ? input.url : input.toString()).includes(
+        "/__vinext/prerender/pages-build-info",
+      )
+        ? Response.json({
+            customAppGetInitialProps: false,
+            nonStaticErrorPage: false,
+            pages: {
+              "/posts/:slug": {
+                getInitialProps: false,
+                getStaticProps: true,
+                getStaticPaths: true,
+                getServerSideProps: false,
+              },
+            },
+          })
+        : Response.json({ fallback: false, paths: [{ params: { slug: "intro" } }] }),
     );
     vi.stubGlobal("fetch", remoteFetch);
     writeFile("package.json", JSON.stringify({ type: "module" }));
@@ -1768,13 +1881,15 @@ describe("prerender path manifest", () => {
     expect(manifest?.paths).toEqual(["/posts/intro"]);
     expect(manifest?.pagesPaths).toEqual(["/posts/intro"]);
     expect(startProdServerMock).not.toHaveBeenCalled();
-    const [requestUrl, requestInit] = remoteFetch.mock.calls[0];
-    expect(requestUrl).toBe(
+    expect(remoteFetch.mock.calls.map(([requestUrl]) => requestUrl)).toEqual([
+      "https://pages-cache.example.workers.dev/__vinext/prerender/pages-build-info",
       "https://pages-cache.example.workers.dev/__vinext/prerender/pages-static-paths?pattern=%2Fposts%2F%3Aslug",
-    );
-    expect(new Headers(requestInit?.headers).get("x-vinext-prerender-secret")).toBe(
-      "pages-discovery-secret",
-    );
+    ]);
+    for (const [, requestInit] of remoteFetch.mock.calls) {
+      expect(new Headers(requestInit?.headers).get("x-vinext-prerender-secret")).toBe(
+        "pages-discovery-secret",
+      );
+    }
   });
 
   it("discovers strict-Vary RSC paths without consulting completed prerender output", async () => {
@@ -2182,9 +2297,7 @@ describe("prerender path manifest", () => {
         "export default function Page() {}",
       ].join("\n"),
     );
-    vi.mocked(fetch).mockResolvedValue(
-      Response.json({ fallback: false, paths: ["/first", "/second"] }),
-    );
+    mockPagesDiscoveryFetch(() => Response.json({ fallback: false, paths: ["/first", "/second"] }));
 
     const [{ emitPrerenderPathManifest }, { resolveNextConfig }] = await Promise.all([
       import("../packages/vinext/src/build/prerender-paths.js"),
@@ -2526,8 +2639,9 @@ describe("prerender path manifest", () => {
     expect(manifest?.paths).toEqual(["/news/foo"]);
     expect(manifest?.rscPaths).toEqual(["/news/foo"]);
     expect(manifest?.loadingShellPaths).toEqual(["/news/foo"]);
+    // The layout key carries the route being built, which its root param errors name.
     expect(fetch).toHaveBeenCalledWith(
-      "http://127.0.0.1:43210/__vinext/prerender/static-params?pattern=layouts%3A%5Bcategory%5D",
+      "http://127.0.0.1:43210/__vinext/prerender/static-params?pattern=layouts%3A%5Bcategory%5D&route=%2F%3Acategory%2Ffoo",
       expect.any(Object),
     );
   });
@@ -2825,7 +2939,7 @@ describe("prerender path manifest", () => {
         "# Hello",
       ].join("\n"),
     );
-    vi.mocked(fetch).mockResolvedValue(Response.json({ fallback: false, paths: ["/hello"] }));
+    mockPagesDiscoveryFetch(() => Response.json({ fallback: false, paths: ["/hello"] }));
 
     const [{ emitPrerenderPathManifest }, { resolveNextConfig }] = await Promise.all([
       import("../packages/vinext/src/build/prerender-paths.js"),
@@ -2924,6 +3038,42 @@ describe("prerender path manifest", () => {
     expect(manifest?.paths).toEqual([]);
     expect(manifest?.rscPaths).toEqual([]);
     expect(manifest?.excludedWarmPaths).toEqual(["/foo"]);
+  });
+
+  it("matches the i18n root against trailing-slash root rules", async () => {
+    // With trailingSlash, applyLocaleToRoutes emits a root rule as
+    // `/:nextInternalLocale(en|fr)/`, so the default-locale root must be
+    // matched as `/en/` (Next.js resolve-routes.ts `maybeAddTrailingSlash`).
+    writeFile("package.json", JSON.stringify({ type: "module" }));
+    writeFile("dist/server/BUILD_ID", "build-a\n");
+    writeFile("dist/server/RSC_BUILD_ID", "rsc-build-a\n");
+    writeFile("dist/server/index.js", "export default {};\n");
+    writeFile("app/page.tsx", "export default function Page() {}\n");
+
+    const [{ emitPrerenderPathManifest }, { resolveNextConfig }] = await Promise.all([
+      import("../packages/vinext/src/build/prerender-paths.js"),
+      import("../packages/vinext/src/config/next-config.js"),
+    ]);
+    const nextConfig = await resolveNextConfig(
+      {
+        trailingSlash: true,
+        i18n: { defaultLocale: "en", locales: ["en", "fr"] },
+        rewrites: () => ({
+          beforeFiles: [{ source: "/", destination: "/other/" }],
+          afterFiles: [],
+          fallback: [],
+        }),
+      },
+      tmpDir,
+    );
+    const manifest = await emitPrerenderPathManifest({
+      nextConfig,
+      responseVary: "verbatim",
+      root: tmpDir,
+    });
+
+    expect(manifest?.paths).toEqual([]);
+    expect(manifest?.excludedWarmPaths).toEqual(["/"]);
   });
 
   it("excludes Pages-owned hybrid paths from App warm discovery", async () => {
@@ -3141,7 +3291,7 @@ describe("prerender path manifest", () => {
           "export default function Page() { return null; }",
         ].join("\n"),
       );
-      vi.mocked(fetch).mockResolvedValue(Response.json({ fallback, paths: [] }));
+      mockPagesDiscoveryFetch(() => Response.json({ fallback, paths: [] }));
 
       const { emitPrerenderPathManifest } =
         await import("../packages/vinext/src/build/prerender-paths.js");
@@ -3682,7 +3832,7 @@ describe("prerender path manifest", () => {
       "pages/api/[...slug].ts",
       "export default function handler(_request, response) { response.end('ok'); }\n",
     );
-    vi.mocked(fetch).mockResolvedValue(
+    mockPagesDiscoveryFetch(() =>
       Response.json({ fallback: false, paths: ["/page/foo", "/api/foo"] }),
     );
 
@@ -3806,7 +3956,7 @@ describe("prerender path manifest", () => {
         "export default function Page() { return null; }",
       ].join("\n"),
     );
-    vi.mocked(fetch).mockResolvedValue(new Response("getStaticPaths exploded", { status: 500 }));
+    mockPagesDiscoveryFetch(() => new Response("getStaticPaths exploded", { status: 500 }));
     const { emitPrerenderPathManifest } =
       await import("../packages/vinext/src/build/prerender-paths.js");
 
@@ -3833,7 +3983,7 @@ describe("prerender path manifest", () => {
         "export default function Page() { return null; }",
       ].join("\n"),
     );
-    vi.mocked(fetch).mockResolvedValue(Response.json(result));
+    mockPagesDiscoveryFetch(() => Response.json(result));
     const { emitPrerenderPathManifest } =
       await import("../packages/vinext/src/build/prerender-paths.js");
 
@@ -3866,7 +4016,9 @@ describe("prerender path manifest", () => {
         "export default function Page() { return null; }",
       ].join("\n"),
     );
-    vi.mocked(fetch).mockResolvedValue(Response.json({ fallback: false, paths: [entry] }));
+    // A shared Response would fail on its second read with an error that also
+    // matches the assertion below, so each request gets its own.
+    mockPagesDiscoveryFetch(() => Response.json({ fallback: false, paths: [entry] }));
     const { emitPrerenderPathManifest } =
       await import("../packages/vinext/src/build/prerender-paths.js");
 

@@ -15,6 +15,7 @@ import {
   createRscRequestUrl,
 } from "vinext/internal/server/app-rsc-cache-busting";
 import { VINEXT_SPECIAL_ERROR_STATUS_HEADER } from "vinext/internal/server/headers";
+import { generateETag } from "vinext/internal/server/http-conditional";
 
 const root = path.resolve(import.meta.dirname, "../../..");
 const appOutput = path.join(root, "examples/response-store-demo/dist/server");
@@ -173,6 +174,23 @@ async function waitForStoredEntries(
 
 async function waitForResponseEntries(pathname: string, count: number): Promise<void> {
   await waitForStoredEntries(() => responseEntries(pathname), count);
+}
+
+// A stale read schedules regeneration in waitUntil and the Store publishes it
+// some time after, so read again until `regenerated` holds instead of
+// assuming it lands within a fixed delay. Returns the last value and how many
+// reads it took, for tests that count renders.
+async function readUntilRegenerated<T>(
+  read: () => Promise<T>,
+  regenerated: (value: T) => boolean,
+): Promise<{ reads: number; value: T }> {
+  let value = await read();
+  let reads = 1;
+  for (; reads < 100 && !regenerated(value); reads++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    value = await read();
+  }
+  return { reads, value };
 }
 
 beforeEach(async () => {
@@ -726,12 +744,14 @@ describe("Cloudflare Workers Response Store adapter", () => {
     await new Promise((resolve) => setTimeout(resolve, 1_100));
     const stale = await cacheStatus(`/api/now?q=${crypto.randomUUID()}`);
     assert.equal(JSON.parse(stale.body).renderId, fillId);
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    const fresh = await cacheStatus("/api/now");
+    const { value: fresh } = await readUntilRegenerated(
+      () => cacheStatus("/api/now"),
+      (result) => JSON.parse(result.body).renderId !== fillId,
+    );
     assert.equal(fresh.status, "HIT");
     assert.notEqual(JSON.parse(fresh.body).renderId, fillId);
     await waitForResponseEntries("/api/now", 1);
-  });
+  }, 15_000);
 
   // Next.js stores a page's notFound() with its 404 and answers a Link's
   // segment prefetch of it with a 200, so the router renders the fallback
@@ -1089,12 +1109,15 @@ describe("Cloudflare Workers Response Store adapter", () => {
       await new Promise((resolve) => setTimeout(resolve, 1_100));
       const stale = await fetch();
       assert.equal(await stale.text(), firstBody);
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      assert.notEqual(await (await fetch()).text(), firstBody);
+      const { value: regenerated } = await readUntilRegenerated(
+        async () => (await fetch()).text(),
+        (body) => body !== firstBody,
+      );
+      assert.notEqual(regenerated, firstBody);
     } finally {
       await inline.dispose();
     }
-  });
+  }, 15_000);
 
   // Next.js regenerates a generated path from its prerender manifest and never
   // reruns getStaticPaths for it; the demo page stops listing its path after
@@ -1113,12 +1136,14 @@ describe("Cloudflare Workers Response Store adapter", () => {
       const first = await fetch();
       await new Promise((resolve) => setTimeout(resolve, 1_100));
       assert.equal(await fetch(), first);
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      assert.notEqual(await fetch(), first);
+      // Every read asserts a 200, so a regeneration that reran getStaticPaths,
+      // which no longer lists the path, fails here or never replaces `first`.
+      const { value: regenerated } = await readUntilRegenerated(fetch, (id) => id !== first);
+      assert.notEqual(regenerated, first);
     } finally {
       await inline.dispose();
     }
-  });
+  }, 15_000);
 
   // Next.js stores the page before it evaluates the ETag, so a crawler's
   // conditional request that fills a cold entry gets a 304 while later
@@ -1598,25 +1623,32 @@ describe("Cloudflare Workers Response Store adapter", () => {
     const page = await request("/pages-prewarm");
     const buildId = (await page.text()).match(/"buildId":"([^"]+)"/)?.[1];
     assert.ok(buildId, "missing the Pages buildId");
+    const dataPath = `/_next/data/${buildId}/pages-prewarm.json`;
     const pages = [
       { path: "/pages-prewarm", headers: {} },
-      { path: `/_next/data/${buildId}/pages-prewarm.json`, headers: {} },
       { path: "/prewarm-target", headers: {} },
+      // A stored notFound() keeps its status.
+      { path: "/special-error/not-found", headers: {} },
+    ];
+    // Next.js sends a page's RSC payload and a Pages data request's JSON from
+    // a Buffer, without an ETag, so it never answers them with a 304.
+    const payloads = [
+      { path: dataPath, headers: {} },
       { path: "/prewarm-target", headers: rscHeaders },
-      // A stored notFound() keeps its status, and its 304 stays a 304.
       { path: "/special-error/not-found?_rsc", headers: rscHeaders },
     ];
-    for (const { path, headers } of [...pages, { path: "/api/now", headers: {} }]) {
+    for (const { path, headers } of [...pages, ...payloads, { path: "/api/now", headers: {} }]) {
       await (await request(path, { headers })).arrayBuffer();
     }
-    for (const path of [
-      "/pages-prewarm",
-      pages[1].path,
-      "/prewarm-target",
-      "/special-error/not-found",
-      "/api/now",
-    ]) {
-      await waitForStoredEntries(async () => (await responseEntries(path)).slice(0, 1), 1);
+    // Each page's entries name its path: its HTML, and its RSC or data entry.
+    for (const [path, count] of [
+      ["/pages-prewarm", 2],
+      [dataPath, 1],
+      ["/prewarm-target", 2],
+      ["/special-error/not-found", 2],
+      ["/api/now", 1],
+    ] as const) {
+      await waitForResponseEntries(path, count);
     }
 
     for (const { path, headers } of pages) {
@@ -1624,7 +1656,8 @@ describe("Cloudflare Workers Response Store adapter", () => {
       assert.equal(stored.headers.get("x-vinext-cache"), "HIT", path);
       const body = await stored.arrayBuffer();
       const etag = stored.headers.get("etag");
-      assert.ok(etag, `missing the stored ETag for ${path}`);
+      // Next.js's ETag hashes the page.
+      assert.equal(etag, generateETag(new TextDecoder().decode(body)), path);
       // Fetch adds Cache-Control: no-cache to a conditional request without
       // one, and no-cache sends the page.
       const conditional = { ...headers, "Cache-Control": "max-age=0", "If-None-Match": etag };
@@ -1658,17 +1691,76 @@ describe("Cloudflare Workers Response Store adapter", () => {
       }
     }
 
-    // Next.js sends a route handler's cached response in full.
+    for (const { path, headers } of payloads) {
+      const stored = await request(path, { headers });
+      assert.equal(stored.headers.get("x-vinext-cache"), "HIT", path);
+      const body = await stored.arrayBuffer();
+      // Nor does the store's per-revision ETag reach the payload.
+      assert.equal(stored.headers.get("etag"), null, path);
+      const response = await request(path, {
+        headers: { ...headers, "Cache-Control": "max-age=0", "If-None-Match": "*" },
+      });
+      assert.equal(response.status, stored.status, path);
+      assert.equal((await response.arrayBuffer()).byteLength, body.byteLength, path);
+    }
+
+    // Next.js sends a route handler's cached response in full, with only the
+    // ETag the handler sets.
     const route = await request("/api/now");
-    const etag = route.headers.get("etag");
     await route.arrayBuffer();
-    assert.ok(etag);
+    assert.equal(route.headers.get("x-vinext-cache"), "HIT");
+    assert.equal(route.headers.get("etag"), null);
     const routeConditional = await request("/api/now", {
-      headers: { "Cache-Control": "max-age=0", "If-None-Match": etag },
+      headers: { "Cache-Control": "max-age=0", "If-None-Match": "*" },
     });
     assert.equal(routeConditional.status, 200);
     assert.equal(routeConditional.headers.get("x-vinext-cache"), "HIT");
     assert.ok(((await routeConditional.json()) as { renderId?: string }).renderId);
+  });
+
+  test("keeps a stored page's ETag when it renders the same page again", async () => {
+    const pathname = "/stable-etag";
+    await (await request(pathname)).arrayBuffer();
+    await waitForResponseEntries(pathname, 1);
+    const stored = await request(pathname);
+    assert.equal(stored.headers.get("x-vinext-cache"), "HIT");
+    const etag = stored.headers.get("etag");
+    assert.equal(etag, generateETag(await stored.text()));
+    const conditional = { "Cache-Control": "max-age=0", "If-None-Match": etag };
+    const revision = async () => (await responseEntries(pathname))[0]?.activeRevision;
+
+    // A stale read regenerates the page in the background.
+    const storedRevision = await revision();
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    await (await request(pathname)).arrayBuffer();
+    for (let attempt = 0; attempt < 40 && (await revision()) === storedRevision; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.notEqual(await revision(), storedRevision, "the page was not regenerated");
+    await waitForResponseEntries(pathname, 1);
+    const regenerated = await request(pathname, { headers: conditional });
+    assert.equal(regenerated.status, 304);
+    assert.equal(regenerated.headers.get("etag"), etag);
+
+    // revalidatePath purges the page, and the next request stores it again.
+    const purge = await request("/api/revalidate-path", {
+      body: JSON.stringify({ path: pathname }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    });
+    assert.equal(purge.status, 200, await purge.text());
+    const miss = await request(pathname, { headers: conditional });
+    assert.equal(miss.headers.get("x-vinext-cache"), "MISS");
+    // Next.js stores the page before it sends it, so its MISS answers the
+    // request's validator too.
+    assert.equal(miss.status, 304);
+    assert.equal(miss.headers.get("etag"), etag);
+    await miss.arrayBuffer();
+    await waitForResponseEntries(pathname, 1);
+    const restored = await request(pathname, { headers: conditional });
+    assert.equal(restored.status, 304);
+    assert.equal(restored.headers.get("x-vinext-cache"), "HIT");
+    assert.equal(restored.headers.get("etag"), etag);
   });
 
   test("caches HEAD independently without storing a body", async () => {
@@ -1877,17 +1969,23 @@ describe("Cloudflare Workers Response Store adapter", () => {
     assert.equal(staleData, firstData);
     assert.equal(stalePageRenders, firstPageRenders + 1);
 
-    await new Promise((resolve) => setTimeout(resolve, 300));
-
-    const freshRoute = await cacheStatus("/api/now");
-    const freshPage = await cacheStatus("/use-cache");
+    const { value: freshRoute } = await readUntilRegenerated(
+      () => cacheStatus("/api/now"),
+      (result) => JSON.parse(result.body).renderId !== firstRouteId,
+    );
+    // Every read renders the dynamic page; the replay that regenerates the
+    // use-cache value calls the cache function without rendering the page.
+    const { reads: pageReads, value: freshPage } = await readUntilRegenerated(
+      () => cacheStatus("/use-cache"),
+      (result) => htmlValue(result.body, "use-cache-value") !== firstData,
+    );
     const freshData = htmlValue(freshPage.body, "use-cache-value");
     const freshPageRenders = Number(htmlValue(freshPage.body, "use-cache-route-renders"));
     assert.notEqual(JSON.parse(freshRoute.body).renderId, firstRouteId);
     assert.notEqual(freshData, firstData);
     assert.match(freshData, /^value:/);
-    assert.equal(freshPageRenders, stalePageRenders + 1);
-  });
+    assert.equal(freshPageRenders, stalePageRenders + pageReads);
+  }, 15_000);
 
   test("regenerates a use-cache value keyed by promise params under its original key", async () => {
     const pathname = "/use-cache-params/replayed";
@@ -1902,12 +2000,13 @@ describe("Cloudflare Workers Response Store adapter", () => {
     const stale = htmlValue((await cacheStatus(pathname)).body, "use-cache-params-value");
     assert.equal(stale, first);
 
-    await new Promise((resolve) => setTimeout(resolve, 300));
-
-    const fresh = htmlValue((await cacheStatus(pathname)).body, "use-cache-params-value");
+    const { value: fresh } = await readUntilRegenerated(
+      async () => htmlValue((await cacheStatus(pathname)).body, "use-cache-params-value"),
+      (value) => value !== first,
+    );
     assert.notEqual(fresh, first);
     assert.match(fresh, /^replayed:/);
-  });
+  }, 15_000);
 
   test("serves stale unstable_cache siblings while it refreshes them", async () => {
     const pathname = "/unstable-cache-siblings";
@@ -1930,9 +2029,10 @@ describe("Cloudflare Workers Response Store adapter", () => {
     // `revalidate` it serves the stale value and refreshes it in the background.
     assert.deepEqual(await read(), first);
 
-    await new Promise((resolve) => setTimeout(resolve, 500));
-
-    const fresh = await read();
+    const { value: fresh } = await readUntilRegenerated(
+      read,
+      (values) => values[0] !== first[0] && values[1] !== first[1],
+    );
     assert.notEqual(fresh[0], first[0]);
     assert.notEqual(fresh[1], first[1]);
     assert.match(fresh[0], /^first:/);
@@ -1949,10 +2049,12 @@ describe("Cloudflare Workers Response Store adapter", () => {
     // The stale read schedules the Store's page replay, which fetches upstream once.
     // The fetch shim must not refresh the same entry a second time.
     assert.equal(await read(), "upstream:1");
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    assert.equal(await read(), "upstream:2");
+    // Stale reads while the replay runs share its revalidation claim, so they
+    // never fetch upstream again.
+    const { value: fresh } = await readUntilRegenerated(read, (value) => value !== "upstream:1");
+    assert.equal(fresh, "upstream:2");
     assert.equal(upstreamRequests, 2);
-  });
+  }, 15_000);
 
   test("keeps the active response when background regeneration becomes non-cacheable", async () => {
     const pathname = `/api/revalidation-policy?key=${crypto.randomUUID()}`;

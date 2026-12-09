@@ -1,6 +1,7 @@
 import { type ViteDevServer } from "vite";
 import { beforeAll, afterAll, describe, expect, it } from "vite-plus/test";
 import { APP_FIXTURE_DIR, fetchHtml, startFixtureServer } from "./helpers.js";
+import { rewriteDestinationCases } from "./rewrite-destination-parity.js";
 
 describe("App Router next.config.js features (dev server integration)", () => {
   let server: ViteDevServer;
@@ -65,6 +66,15 @@ describe("App Router next.config.js features (dev server integration)", () => {
     const html = await res.text();
     expect(html).toContain("About");
   });
+
+  it.each(rewriteDestinationCases)(
+    "retains the correct filesystem route for a rewrite from $source",
+    async ({ source, marker }) => {
+      const response = await fetch(`${baseUrl}${source}`);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain(marker);
+    },
+  );
 
   // In App Router execution order, beforeFiles rewrites run after middleware.
   // has/missing conditions on beforeFiles rules should therefore evaluate against
@@ -136,6 +146,27 @@ describe("App Router next.config.js features (dev server integration)", () => {
     });
   });
 
+  // Next.js patchSetHeaderWithCookieSupport keeps middleware cookies ahead of
+  // a Pages API route's res.setHeader("Set-Cookie"), even when it then throws.
+  it("keeps middleware cookies when a Pages API route sets Set-Cookie", async () => {
+    const res = await fetch(`${baseUrl}/api/pages-set-cookie-header`);
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
+    await expect(res.json()).resolves.toEqual({ ok: true });
+  });
+
+  it("keeps middleware cookies when a Pages API route throws after setting Set-Cookie", async () => {
+    const res = await fetch(`${baseUrl}/api/pages-set-cookie-header?throw`);
+    expect(res.status).toBe(500);
+    expect(res.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
+  });
+
+  it("keeps middleware cookies when Pages getServerSideProps sets Set-Cookie", async () => {
+    const res = await fetch(`${baseUrl}/pages-gssp-set-cookie`);
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
+  });
+
   it("applies custom headers from next.config.js on API routes", async () => {
     const res = await fetch(`${baseUrl}/api/hello`);
     expect(res.headers.get("x-custom-header")).toBe("vinext-app");
@@ -174,20 +205,22 @@ describe("App Router next.config.js features (dev server integration)", () => {
     expect(res.redirected).toBe(false);
   });
 
-  // ── Config source literals retain raw request identity ──
-  // Next.js parity: resolve-routes.ts matches custom routes against curPathname.
+  // ── Config sources see unreserved escapes canonicalized ──
+  // `%61` and `%6F` are RFC 3986 unreserved characters, decoded at the request
+  // boundary so an encoded alias cannot skip a rule its decoded spelling takes.
+  // Reserved escapes keep their raw identity (resolve-routes.ts curPathname).
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-utils/resolve-routes.ts
 
-  it("does not match a percent-encoded redirect source alias", async () => {
+  it("matches a percent-encoded unreserved redirect source alias", async () => {
     const res = await fetch(`${baseUrl}/%6Fld-%61bout`, { redirect: "manual" });
-    expect(res.status).toBe(404);
-    expect(res.headers.get("location")).toBeNull();
+    expect(res.status).toBe(308);
+    expect(res.headers.get("location")).toContain("/about");
   });
 
-  it("does not match a percent-encoded header source alias", async () => {
+  it("matches a percent-encoded unreserved header source alias", async () => {
     const res = await fetch(`${baseUrl}/%61bout`);
-    expect(res.status).toBe(404);
-    expect(res.headers.get("x-page-header")).toBeNull();
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-page-header")).toBe("about-page");
   });
 
   it("encoded slashes stay within a single segment for config header matching", async () => {
@@ -195,9 +228,9 @@ describe("App Router next.config.js features (dev server integration)", () => {
     expect(res.headers.get("x-custom-header")).toBeNull();
   });
 
-  it("does not match a percent-encoded rewrite source alias", async () => {
+  it("matches a percent-encoded unreserved rewrite source alias", async () => {
     const res = await fetch(`${baseUrl}/rewrite-%61bout`);
-    expect(res.status).toBe(404);
-    expect(await res.text()).not.toContain("About");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("About");
   });
 });

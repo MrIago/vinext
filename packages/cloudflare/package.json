@@ -1,6 +1,6 @@
 {
   "name": "@vinext/cloudflare",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Cloudflare cache and image adapters for vinext.",
   "homepage": "https://vinext.dev/",
   "license": "MIT",
@@ -37,6 +37,10 @@
     "./internal/version-deploy": {
       "types": "./dist/version-deploy.d.ts",
       "import": "./dist/version-deploy.js"
+    },
+    "./context": {
+      "types": "./dist/context.d.ts",
+      "import": "./dist/context.js"
     },
     "./cache/*": {
       "types": "./dist/cache/*.d.ts",

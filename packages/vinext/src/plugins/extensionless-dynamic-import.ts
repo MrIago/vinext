@@ -14,7 +14,12 @@ import { createTransformCache } from "./transform-cache.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { NODE_MODULES_PATH_RE } from "../utils/path.js";
 import { isUnknownRecord } from "../utils/record.js";
-import { escapeRegExp, exactRegExpLiteral } from "../utils/regex.js";
+import {
+  escapeRegExp,
+  exactRegExpLiteral,
+  prefixRegExpLiteral,
+  queryAwareExactRegExpLiteral,
+} from "../utils/regex.js";
 
 const MODULE_EXTENSIONS = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"];
 type ExtensionlessImport = {
@@ -112,11 +117,26 @@ type TransformResult = {
   map: ReturnType<MagicString["generateMap"]>;
 } | null;
 
+// `import(` and a template literal, with only what `isImportPrefix` allows
+// between them: whitespace, block comments, and line comments ended by a
+// newline. Every import `parseExtensionlessImport` rewrites starts this way,
+// so a module without the match has nothing to rewrite and isn't parsed. Each
+// alternative of the repeated group can match only one way (a block comment
+// ends at its first `*\/`), so it can't backtrack exponentially.
+const TEMPLATE_DYNAMIC_IMPORT_RE =
+  /\bimport\s*\((?:\s|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/|\/\/[^\n]*\n)*`/;
+
+/** Whether `code` might hold a dynamic `import()` of a template literal. */
+export function mayContainTemplateDynamicImport(code: string): boolean {
+  return TEMPLATE_DYNAMIC_IMPORT_RE.test(code);
+}
+
 function transformExtensionlessImports(
   code: string,
   id: string,
   config: TransformConfig,
 ): TransformResult {
+  if (!mayContainTemplateDynamicImport(code)) return null;
   const lang = scriptParserLanguage(id)!;
 
   let ast: ESTree.Program;
@@ -375,6 +395,21 @@ function aliasesMayMatch(aliases: readonly Alias[], requestPattern: string): boo
       // Exact tsconfig `paths` keys are anchored literals: `^key$`.
       const literal = exactRegExpLiteral(find);
       if (literal !== null) return matchesTemplatePattern(requestPattern, literal);
+      // Exact tsconfig `paths` keys: `^key(?=[?#]|$)` matches `key`, `key?*`
+      // and `key#*`, and the dynamic part can supply the `?` or `#`.
+      const queryAwareLiteral = queryAwareExactRegExpLiteral(find);
+      if (queryAwareLiteral !== null) {
+        return (
+          matchesTemplatePattern(requestPattern, queryAwareLiteral) ||
+          wildcardPatternsMayIntersect(requestPattern, `${queryAwareLiteral}?*`) ||
+          wildcardPatternsMayIntersect(requestPattern, `${queryAwareLiteral}#*`)
+        );
+      }
+      // Declaration-only wildcard keys match below a literal prefix: `^key/`.
+      const prefix = prefixRegExpLiteral(find);
+      if (prefix !== null) {
+        return requestPrefix.startsWith(prefix) || prefix.startsWith(requestPrefix);
+      }
       // Arbitrary regular-expression/template intersection is not decidable.
       return !isViteInternalAlias(alias);
     }

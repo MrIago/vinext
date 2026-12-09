@@ -7,12 +7,16 @@
  *
  * Previously housed in server/app-dev-server.ts.
  */
-import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { buildAppRscManifestCode } from "./app-rsc-manifest.js";
 import { resolveEntryPath } from "./runtime-entry-module.js";
+import { collectConfigSources, precompiledConfigSourcesCode } from "../config/config-source.js";
 import { toSlash } from "pathslash";
 import { classifyAppPageRouteStaticEligibility } from "../build/app-page-static-eligibility.js";
+import {
+  DRAFT_MODE_SECRET_REFERENCE,
+  PRERENDER_SECRET_REFERENCE,
+} from "../build/build-values-module.js";
 import { extractExportConstString, getAppRouteRenderEntryPath } from "../build/report.js";
 import type {
   NextHeader,
@@ -23,6 +27,7 @@ import type {
 } from "../config/next-config.js";
 import type { ImageConfig } from "../server/image-optimization.js";
 import { appRouteHasMainTreeLoadingBoundary, type AppRoute } from "../routing/app-router.js";
+import type { AppRouteRuntime } from "../build/app-route-runtime.js";
 import { routePatternParts } from "../routing/route-pattern.js";
 import { generateDevOriginCheckCode } from "../server/dev-origin-check.js";
 import { safeJsonStringify } from "../server/html.js";
@@ -62,6 +67,10 @@ const appServerActionExecutionPath = resolveEntryPath(
   "../server/app-server-action-execution.js",
   import.meta.url,
 );
+const appServerActionRuntimePath = resolveEntryPath(
+  "../server/app-server-action-runtime.js",
+  import.meta.url,
+);
 const serverReferenceLoaderPath = resolveEntryPath(
   "../server/server-reference-loader.js",
   import.meta.url,
@@ -71,6 +80,7 @@ const appActionForwardingPath = resolveEntryPath(
   import.meta.url,
 );
 const appMiddlewarePath = resolveEntryPath("../server/app-middleware.js", import.meta.url);
+const appFontCssPath = resolveEntryPath("../server/app-font-css.js", import.meta.url);
 const metadataRouteResponsePath = resolveEntryPath(
   "../server/metadata-route-response.js",
   import.meta.url,
@@ -113,12 +123,25 @@ const appPageElementBuilderPath = resolveEntryPath(
   "../server/app-page-element-builder.js",
   import.meta.url,
 );
+const appRouteTreePrefetchPath = resolveEntryPath(
+  "../server/app-route-tree-prefetch.js",
+  import.meta.url,
+);
+const appPrefetchHintsFlightPath = resolveEntryPath(
+  "../server/app-prefetch-hints-flight.js",
+  import.meta.url,
+);
+const appSegmentDataPath = resolveEntryPath("../server/app-segment-data.js", import.meta.url);
 const instrumentationRuntimePath = resolveEntryPath(
   "../server/instrumentation-runtime.js",
   import.meta.url,
 );
 const isolateSharedPromisePath = resolveEntryPath(
   "../server/isolate-shared-promise.js",
+  import.meta.url,
+);
+const nodeBuildWorkerdGuardPath = resolveEntryPath(
+  "../server/node-build-workerd-guard.js",
   import.meta.url,
 );
 const appRscErrorHandlerPath = resolveEntryPath(
@@ -142,6 +165,7 @@ const appPrerenderStaticParamsPath = resolveEntryPath(
   "../server/app-prerender-static-params.js",
   import.meta.url,
 );
+const appParamMatchingPath = resolveEntryPath("../server/app-param-matching.js", import.meta.url);
 const seedCachePath = resolveEntryPath("../server/seed-cache.js", import.meta.url);
 const pregeneratedConcretePathsPath = resolveEntryPath(
   "../server/pregenerated-concrete-paths.js",
@@ -152,8 +176,21 @@ const appHookWarningSuppressionPath = resolveEntryPath(
   import.meta.url,
 );
 const serverGlobalsPath = resolveEntryPath("../server/server-globals.js", import.meta.url);
+const configSourcePath = resolveEntryPath("../config/config-source.js", import.meta.url);
 const appPagesBridgePath = resolveEntryPath("../server/app-pages-bridge.js", import.meta.url);
 const routePatternPath = resolveEntryPath("../routing/route-pattern.js", import.meta.url);
+const memoizeModuleLoaderPath = resolveEntryPath(
+  "../utils/memoize-module-loader.js",
+  import.meta.url,
+);
+// The entry imports the SSR entry through this module, which keeps plugin-rsc's
+// `import.meta.viteRsc.loadModule` rewrite (a full scan and sourcemap of the
+// module) off the generated entry. See server/app-rsc-load-ssr-entry.ts.
+const loadSsrEntryPath = resolveEntryPath("../server/app-rsc-load-ssr-entry.js", import.meta.url);
+const devShellValidationChannelPath = resolveEntryPath(
+  "../server/dev-shell-validation-channel.js",
+  import.meta.url,
+);
 
 /**
  * Resolved config options relevant to App Router request handling.
@@ -162,6 +199,11 @@ const routePatternPath = resolveEntryPath("../routing/route-pattern.js", import.
 type AppRouterConfig = {
   /** Register the application's direct OpenTelemetry ESM loader in Node builds. */
   nodeOpenTelemetryLoader?: boolean;
+  /**
+   * A build without the Cloudflare or Nitro plugin: its entry is the Node
+   * handler, so it refuses to load in workerd with the fix (#3185).
+   */
+  nodeServerBuild?: boolean;
   actionOwners?: Record<string, string[]> | null;
   /**
    * Read each render's font owners from the dev module graph rather than the
@@ -215,6 +257,8 @@ type AppRouterConfig = {
   inlineCss?: boolean;
   /** Enable standalone route-miss 404 handling (from experimental.globalNotFound). */
   globalNotFound?: boolean;
+  /** From experimental.explicitParallelRouteChildren; defaults to `true`, as in Next.js 16.4. */
+  explicitParallelRouteChildren?: boolean;
   /** Enables Next.js Cache Components semantics for App Router document HTML. */
   cacheComponents?: boolean;
   /** Reads an MDX source's ESM exports, as the prerender listing does. */
@@ -223,6 +267,13 @@ type AppRouterConfig = {
   prefetchInlining?: PrefetchInliningConfig;
   /** Whether the RSC build discovered any server references. Defaults to true. */
   hasServerActions?: boolean;
+  /**
+   * Canonical server-reference ids mapped to their Edge-qualified counterparts
+   * (cloudflare/vinext#2935). Production only; dev derives the Edge id.
+   */
+  serverActionRuntimeMap?: Record<string, string>;
+  /** Precomputed effective runtimes aligned with `routes`. */
+  routeRuntimes?: readonly AppRouteRuntime[];
   /** Internationalization routing config for middleware matcher locale handling. */
   i18n?: NextI18nConfig | null;
   imageConfig?: ImageConfig;
@@ -238,6 +289,11 @@ type AppRouterConfig = {
   /** Absolute path to `app/not-found.{tsx,ts,js,jsx}` when present. */
   appNotFoundPath?: string | null;
   /**
+   * Absolute path to `app/layout.{tsx,ts,js,jsx}` when present, for an app
+   * whose routes don't reveal it, such as one with no App page.
+   */
+  appLayoutPath?: string | null;
+  /**
    * When true, the project has a `pages/` directory alongside the App Router.
    * The generated RSC entry exposes `/__vinext/prerender/pages-static-paths`
    * so `prerenderPages` can call `getStaticPaths` via `wrangler unstable_startWorker`
@@ -248,10 +304,6 @@ type AppRouterConfig = {
   hasPagesDir?: boolean;
   /** Exact public/ file routes, using normalized leading-slash pathnames. */
   publicFiles?: string[];
-  /** Server-only token used to validate the draft-mode bypass cookie. */
-  draftModeSecret?: string;
-  /** Server-only token used to authorize build-time prerender endpoints. */
-  prerenderSecret?: string;
   /** next.config `skipProxyUrlNormalize`. */
   skipProxyUrlNormalize?: boolean;
   /** next.config `skipTrailingSlashRedirect`. */
@@ -349,6 +401,72 @@ function directRequestForcesDynamic(route: AppRoute, forcesDynamic: ForcesDynami
     : appPageSegmentConfigPaths(route).some(forcesDynamic);
 }
 
+type AppRouteSlot = AppRoute["parallelSlots"][number];
+type AppRouteIntercept = AppRoute["siblingIntercepts"][number];
+
+/**
+ * Whether the render of an intercept takes a `dynamic = "force-dynamic"` file.
+ * Next.js renders it as the intercepting route's own app path, so these are
+ * the files `resolveAppPageInterceptSegmentConfig` reads for it: the owner's
+ * layouts, the intercepted slot's layout, the intercept's layouts and page,
+ * and the other slots of the owner's layouts. The source route's page is not
+ * among them. The owner's `default` and the other slots' defaults only take
+ * part when the request renders the intercepting route whole; they are read
+ * either way.
+ */
+function interceptForcesDynamic(
+  route: AppRoute,
+  intercept: AppRouteIntercept,
+  slot: AppRouteSlot | null,
+  forcesDynamic: ForcesDynamic,
+): boolean {
+  const ownerPosition = slot
+    ? (slot.ownerTreePosition ??
+      route.layoutTreePositions[slot.layoutIndex] ??
+      route.routeSegments.length)
+    : intercept.sourcePageSegments
+      ? intercept.sourcePageSegments.length - (intercept.branchSegments ?? []).length
+      : route.routeSegments.length;
+  const ownerLayouts = route.layouts.filter(
+    (_, index) => (route.layoutTreePositions[index] ?? 0) <= ownerPosition,
+  );
+  const otherSlots = route.parallelSlots.filter(
+    (other) =>
+      other !== slot &&
+      (other.ownerTreePosition ?? route.layoutTreePositions[other.layoutIndex] ?? 0) <=
+        ownerPosition,
+  );
+  return [
+    ...ownerLayouts,
+    slot?.layoutPath,
+    ...intercept.layoutPaths,
+    intercept.pagePath,
+    ...(slot ? [intercept.ownerDefaultPath] : []),
+    ...otherSlots.flatMap((other) => [
+      ...(other.pagePath
+        ? [other.layoutPath, ...(other.configLayoutPaths ?? []), other.pagePath]
+        : []),
+      other.defaultPath,
+    ]),
+  ].some(forcesDynamic);
+}
+
+/**
+ * Whether the route's layouts, or its parallel slots, take a
+ * `dynamic = "force-dynamic"` file. A sibling intercept whose owner only
+ * stands in for its marker directory renders in this route's place, with all
+ * of them around it.
+ */
+function layoutTreeForcesDynamic(route: AppRoute, forcesDynamic: ForcesDynamic): boolean {
+  return [
+    ...route.layouts,
+    ...route.parallelSlots.flatMap((slot) => [
+      ...(slot.pagePath ? [slot.layoutPath, ...(slot.configLayoutPaths ?? []), slot.pagePath] : []),
+      slot.defaultPath,
+    ]),
+  ].some(forcesDynamic);
+}
+
 function buildAppRequestRouteMetadata(routes: AppRoute[]): unknown[] {
   const readSource = createSegmentSourceReader();
   const forcesDynamic = createForcesDynamicReader(readSource);
@@ -363,21 +481,15 @@ function buildAppRequestRouteMetadata(routes: AppRoute[]): unknown[] {
 
   return routes.map((route) => ({
     canUseCanonicalLoadingShell: appRouteHasMainTreeLoadingBoundary(route),
-    forceDynamic:
-      directRequestForcesDynamic(route, forcesDynamic) ||
-      [
-        ...route.parallelSlots.flatMap((slot) =>
-          slot.interceptingRoutes.flatMap((intercept) => [
-            ...intercept.layoutPaths,
-            intercept.pagePath,
-            intercept.ownerDefaultPath,
-          ]),
-        ),
-        ...route.siblingIntercepts.flatMap((intercept) => [
-          ...intercept.layoutPaths,
-          intercept.pagePath,
-        ]),
-      ].some(forcesDynamic),
+    // Next.js rewrites an intercepted request to the intercepting route's own
+    // app path, which collects segment config from its own tree. So an
+    // interceptor's config applies only to the render it intercepts (its
+    // `forceDynamic` below), never to a direct request to this route.
+    forceDynamic: directRequestForcesDynamic(route, forcesDynamic),
+    // A sibling intercept whose owner only stands in for its marker directory
+    // renders from the concrete source route, under that route's layouts and
+    // slots.
+    layoutTreeForceDynamic: layoutTreeForcesDynamic(route, forcesDynamic),
     ids: route.ids ?? null,
     pattern: route.pattern,
     patternParts: route.patternParts,
@@ -403,6 +515,7 @@ function buildAppRequestRouteMetadata(routes: AppRoute[]): unknown[] {
           slotPatternParts: slot.slotPatternParts ?? null,
           slotParamNames: slot.slotParamNames ?? null,
           intercepts: slot.interceptingRoutes.map((intercept) => ({
+            forceDynamic: interceptForcesDynamic(route, intercept, slot, forcesDynamic),
             id: intercept.id ?? null,
             targetPattern: intercept.targetPattern,
             sourceMatchPattern: intercept.sourceMatchPattern,
@@ -431,6 +544,8 @@ function buildAppRequestRouteMetadata(routes: AppRoute[]): unknown[] {
       ]),
     ),
     siblingIntercepts: route.siblingIntercepts.map((intercept) => ({
+      forceDynamic: interceptForcesDynamic(route, intercept, null, forcesDynamic),
+      branchForceDynamic: [...intercept.layoutPaths, intercept.pagePath].some(forcesDynamic),
       id: intercept.id ?? null,
       targetPattern: intercept.targetPattern,
       sourceMatchPattern: intercept.sourceMatchPattern,
@@ -488,8 +603,21 @@ __registerCdnPurgeRoutes(${JSON.stringify(purgeRoutes)});`;
 }
 
 /** Generate the module-free App request stage used by multi-stage Worker outputs. */
+/**
+ * Seeds the config source cache with the redirect, rewrite and header sources
+ * compiled at build time, so a cold isolate does not compile them on its
+ * first request (#389). Empty when the config has no rules.
+ */
+function generateConfigSourceSeedCode(config: AppRouterConfig | undefined): string {
+  const sources = collectConfigSources(config);
+  if (sources.length === 0) return "";
+  return `import { seedCompiledConfigSources as __seedCompiledConfigSources } from ${JSON.stringify(configSourcePath)};
+__seedCompiledConfigSources(${precompiledConfigSourcesCode(sources)});
+`;
+}
+
 export function generateAppRequestRscEntry(
-  appDir: string,
+  _appDir: string,
   routes: AppRoute[],
   middlewarePath?: string | null,
   metadataRoutes?: MetadataFileRoute[],
@@ -499,7 +627,6 @@ export function generateAppRequestRscEntry(
   config?: AppRouterConfig,
   instrumentationPath?: string | null,
 ): string {
-  void appDir;
   const bp = basePath ?? "";
   const ts = trailingSlash ?? false;
   const hasPagesDir = config?.hasPagesDir ?? false;
@@ -515,7 +642,7 @@ export function generateAppRequestRscEntry(
 
   return `
 import ${JSON.stringify(serverGlobalsPath)};
-import { createAppRscRequestHandler } from "vinext/server/app-rsc-handler";
+${generateConfigSourceSeedCode(config)}import { createAppRscRequestHandler } from "vinext/server/app-rsc-handler";
 import __cacheabilityRequestProjection from "virtual:vinext-cacheability-request-projection";
 import { createAppRscRouteMatcher as __createAppRscRouteMatcher } from ${JSON.stringify(appRscRouteMatchingPath)};
 import { dispatchAppRequestStage as __dispatchAppRequestStage } from ${JSON.stringify(appRequestStageDispatchPath)};
@@ -550,9 +677,9 @@ ${
 }
 ${
   hasPagesDir
-    ? `import { getDraftModeCookieHeader } from "next/headers";
+    ? `import { getDraftModeCookieHeader } from "vinext/shims/headers";
 import * as __pagesRequestEntry from "virtual:vinext-pages-request-entry";
-import { matchPagesFallbackRoute as __matchPagesFallbackRoute, renderPagesFallback as __renderPagesFallback } from ${JSON.stringify(appPagesBridgePath)};
+import { applyMiddlewareHeadersToStagedPagesApiResponse as __applyMiddlewareHeadersToStagedPagesApiResponse, matchPagesFallbackRoute as __matchPagesFallbackRoute, renderPagesFallback as __renderPagesFallback } from ${JSON.stringify(appPagesBridgePath)};
 import { buildRequestHeadersFromMiddlewareResponse as __buildRequestHeadersFromMiddlewareResponse } from ${JSON.stringify(middlewareRequestHeadersPath)};
 import { applyRouteHandlerMiddlewareContext as __applyRouteHandlerMiddlewareContext } from ${JSON.stringify(appRouteHandlerMiddlewareContextPath)};`
     : ""
@@ -568,8 +695,8 @@ ${
 
 const __basePath = ${JSON.stringify(bp)};
 const __trailingSlash = ${JSON.stringify(ts)};
-const __draftModeSecret = ${JSON.stringify(config?.draftModeSecret ?? "")};
-export const __prerenderSecret = ${JSON.stringify(config?.prerenderSecret ?? "")};
+const __draftModeSecret = ${DRAFT_MODE_SECRET_REFERENCE} ?? "";
+export const __prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? "";
 export const __assetPrefix = ${JSON.stringify(config?.assetPrefix ?? "")};
 export const __crossOrigin = ${JSON.stringify(config?.crossOrigin ?? "")};
 export { __basePath };
@@ -579,6 +706,11 @@ export const __imageAllowedWidths = ${JSON.stringify([
   ])};
 export const __imageConfig = ${JSON.stringify({
     qualities: config?.imageConfig?.qualities,
+    formats: config?.imageConfig?.formats,
+    remotePatterns: config?.imageConfig?.remotePatterns,
+    domains: config?.imageConfig?.domains,
+    maximumRedirects: config?.imageConfig?.maximumRedirects,
+    maximumDiskCacheSize: config?.imageConfig?.maximumDiskCacheSize,
     localPatterns: config?.imageConfig?.localPatterns,
     dangerouslyAllowSVG: config?.imageConfig?.dangerouslyAllowSVG,
     dangerouslyAllowLocalIP: config?.imageConfig?.dangerouslyAllowLocalIP,
@@ -596,9 +728,9 @@ const __routeMatcher = __createAppRscRouteMatcher(__routes, ${JSON.stringify(bui
 const __metadataRouteMatchers = ${JSON.stringify(metadataRouteMatchers)};
 ${generateCdnPurgeRoutesRegistration(routes, metadataRoutes, config)}
 
-function matchRoute(pathname) { return __routeMatcher.matchRoute(pathname); }
-function matchRequestRoute(pathname) { return __routeMatcher.matchRequestRoute(pathname); }
-function matchRawRequestRoute(pathname) { return __routeMatcher.matchRawRequestRoute(pathname); }
+function matchRoute(pathname, excludedRoutes) { return __routeMatcher.matchRoute(pathname, excludedRoutes); }
+function matchRequestRoute(pathname, excludedRoutes) { return __routeMatcher.matchRequestRoute(pathname, excludedRoutes); }
+function matchRawRequestRoute(pathname, excludedRoutes) { return __routeMatcher.matchRawRequestRoute(pathname, excludedRoutes); }
 function hasInterceptionId(interceptionId) { return __routeMatcher.hasInterceptionId(interceptionId); }
 function __isMetadataPath(pathname) {
   const parts = pathname.split("/").filter(Boolean);
@@ -676,6 +808,9 @@ const __requestHandler = createAppRscRequestHandler({
       interceptionRendersWholeInterceptingRoute: intercept.rendersWholeInterceptingRoute,
       interceptionRendersTargetLayouts: intercept.rendersTargetLayouts,
       interceptionRawRendersTargetLayouts: intercept.rawRendersTargetLayouts,
+      interceptingPageSegments: intercept.sourcePageSegments ?? null,
+      interceptingPageParams: { ...intercept.sourceMatchedParams, ...intercept.matchedParams },
+      interceptionForceDynamic: intercept.forceDynamic === true,
       route,
       params: pickParams(route, intercept.sourceMatchedParams),
     };
@@ -713,9 +848,9 @@ const __requestHandler = createAppRscRequestHandler({
       ? `matchPagesRoute(pathname, request) {
     return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request);
   },
-  async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url }) {
+  async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(
-      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url },
+      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url },
       {
         async loadPagesEntry() {
           if (!dispatchPagesResponseStage) {
@@ -723,10 +858,14 @@ const __requestHandler = createAppRscRequestHandler({
           }
           return {
             ...__pagesRequestEntry,
-            handleApiRoute(stageRequest) { return dispatchPagesResponseStage(stageRequest, "api"); },
-            renderPage(stageRequest, pagesUrl) {
-              const route = __pagesRequestEntry.matchPageRoute?.(pagesUrl, stageRequest)?.route;
-              return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesRequestEntry.hasRequestAwareDocument, route?.runsInitialProps === true);
+            async handleApiRoute(stageRequest, _url, _ctx, _origin, _runtime, _initialHeaders, middlewareResponseHeaders) {
+              const response = await dispatchPagesResponseStage(stageRequest, "api");
+              return __applyMiddlewareHeadersToStagedPagesApiResponse(response, middlewareResponseHeaders);
+            },
+            renderPage(stageRequest, pagesUrl, _query, _ctx, _middlewareHeaders, renderOptions) {
+              const excluded = renderOptions?.noFallbackRoutes?.length ? new Set(renderOptions.noFallbackRoutes) : undefined;
+              const route = __pagesRequestEntry.matchPageRoute?.(pagesUrl, stageRequest, excluded)?.route;
+              return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesRequestEntry.hasRequestAwareDocument, route?.runsInitialProps === true, renderOptions?.reportNoFallback ? { routes: renderOptions.noFallbackRoutes ?? [] } : undefined);
             },
           };
         },
@@ -806,20 +945,24 @@ export function generateRscEntry(
   const cacheComponents = config?.cacheComponents === true;
   const prefetchInlining = config?.prefetchInlining ?? false;
   const hasServerActions = config?.hasServerActions !== false;
+  const serverActionRuntimeMap = config?.serverActionRuntimeMap ?? {};
   const actionOwners = config?.actionOwners;
   const devFontOwners = config?.devFontOwners === true;
   const hasAppRouteHandlers = routes.some((route) => route.routePath !== null);
   const i18nConfig = config?.i18n ?? null;
   const hasPagesDir = config?.hasPagesDir ?? false;
   const publicFiles = config?.publicFiles ?? [];
-  const draftModeSecret = config?.draftModeSecret ?? randomUUID();
-  const prerenderSecret = config?.prerenderSecret ?? randomUUID();
   const imageAllowedWidths = [
     ...(config?.imageConfig?.deviceSizes ?? DEFAULT_DEVICE_SIZES),
     ...(config?.imageConfig?.imageSizes ?? DEFAULT_IMAGE_SIZES),
   ];
   const imageConfig = {
     qualities: config?.imageConfig?.qualities,
+    formats: config?.imageConfig?.formats,
+    remotePatterns: config?.imageConfig?.remotePatterns,
+    domains: config?.imageConfig?.domains,
+    maximumRedirects: config?.imageConfig?.maximumRedirects,
+    maximumDiskCacheSize: config?.imageConfig?.maximumDiskCacheSize,
     localPatterns: config?.imageConfig?.localPatterns,
     dangerouslyAllowSVG: config?.imageConfig?.dangerouslyAllowSVG,
     dangerouslyAllowLocalIP: config?.imageConfig?.dangerouslyAllowLocalIP,
@@ -831,11 +974,15 @@ export function generateRscEntry(
   const manifestCode = buildAppRscManifestCode({
     deferEagerImports: Boolean(instrumentationPath),
     routes,
+    routeRuntimes: config?.routeRuntimes,
+    readMdxEsm: config?.readMdxEsm,
     metadataRoutes,
     globalErrorPath,
     globalNotFoundPath:
       config?.globalNotFound === true ? (config.globalNotFoundPath ?? null) : null,
     appNotFoundPath: config?.appNotFoundPath ?? null,
+    appLayoutPath: config?.appLayoutPath ?? null,
+    explicitParallelRouteChildren: config?.explicitParallelRouteChildren !== false,
   });
   const {
     imports,
@@ -858,7 +1005,7 @@ export function generateRscEntry(
 let __hybridPagesApplication;
 export function __ensureHybridPagesApplication(ctx) {
   return __hybridPagesApplication ??= __shareIsolatePromise((async () => {
-    const __pagesEntry = await import.meta.viteRsc.loadModule("ssr", "index");
+    const __pagesEntry = await __loadSsrEntry();
     await __pagesEntry.__ensureInstrumentation?.(ctx);
     return __pagesEntry;
   })(), ctx);
@@ -866,6 +1013,10 @@ export function __ensureHybridPagesApplication(ctx) {
 async function __loadPrerenderPagesRoutes() {
   const __gspSsrEntry = await __ensureHybridPagesApplication();
   return __gspSsrEntry.pageRoutes;
+}
+async function __loadPrerenderPagesBuildInfo() {
+  const __pagesEntry = await __ensureHybridPagesApplication();
+  return __pagesEntry.__pagesBuildInfo();
 }
 `
     : "export function __ensureHybridPagesApplication() {}";
@@ -889,7 +1040,13 @@ export function __ensureInstrumentation(ctx) {
 }`
     : "export function __ensureInstrumentation() {}";
 
-  return `
+  return `${
+    config?.nodeServerBuild && !responseStageOnly
+      ? `// Evaluated before any other module, so workerd reports the missing
+// cloudflare() plugin instead of a failure deeper in the Node build (#3185).
+import ${JSON.stringify(nodeBuildWorkerdGuardPath)};`
+      : ""
+  }
 ${
   hasAppRouteHandlers
     ? `// Capture the canonical Request surface before any user module can extend it.
@@ -898,35 +1055,50 @@ import ${JSON.stringify(appRouteRequestBuiltInsPath)};`
     : ""
 }
 import ${JSON.stringify(serverGlobalsPath)};
-import __cacheabilityManifest from "virtual:vinext-cacheability-manifest";
+${generateConfigSourceSeedCode(config)}import __cacheabilityManifest from "virtual:vinext-cacheability-manifest";
 export { __cacheabilityManifest };
 ${
   hasServerActions
-    ? `import { loadServerAction, createTemporaryReferenceSet } from "@vitejs/plugin-rsc/rsc";\n`
-    : ""
-}import {
-  createClientManifest as _createClientManifest,${
-    hasServerActions
-      ? `
-  createServerManifest as _createServerManifest,`
-      : ""
-  }
-} from "@vitejs/plugin-rsc/core/rsc";
+    ? `import {
+  createTemporaryReferenceSet,
+  decodeAction,
+  decodeFormState,
+  decodeReply,
+  loadServerAction,
+} from "@vitejs/plugin-rsc/rsc";\n`
+    : // Decoding a prerendered payload (segment data collection) resolves each
+      // client reference through plugin-rsc's server require ($$decode-client
+      // ids), which only @vitejs/plugin-rsc/rsc installs, and only an app with
+      // server actions imports it. An app without server references has none
+      // to load, so the decode-only require rejects any.
+      `import { setRequireModule as __setRequireModule } from "@vitejs/plugin-rsc/core/rsc";
+__setRequireModule({
+  load: (id) => Promise.reject(new Error("[vinext] server reference not found '" + id + "'")),
+});
+`
+}import { createClientManifest as _createClientManifest } from "@vitejs/plugin-rsc/core/rsc";
 import { renderToReadableStream as _renderToReadableStream } from "@vitejs/plugin-rsc/vendor/react-server-dom/server.edge";
 import { prerender as _prerender } from "@vitejs/plugin-rsc/vendor/react-server-dom/static.edge";
-import { createClientReferenceChunksManifest } from ${JSON.stringify(appClientReferenceManifestPath)};
 ${
-  hasServerActions
-    ? `// plugin-rsc's decoders fix an unscoped server manifest; React's own take the
-// manifest, so actions can scope the server references they decode per route.
+  prefetchInlining
+    ? `import { decodePrerenderedFlight as __decodePrerenderedFlight } from ${JSON.stringify(appPrefetchHintsFlightPath)};
 import {
-  decodeAction as _decodeAction,
-  decodeFormState as _decodeFormState,
-  decodeReply as _decodeReply,
-} from "@vitejs/plugin-rsc/vendor/react-server-dom/server.edge";
-`
-    : ""
-}import { createRscRenderer } from ${JSON.stringify(rscRenderStreamPath)};
+  createRouteTreePrefetch as __createRouteTreePrefetch,
+  measureAppRouteTreePrefetchSizes as __measureAppRouteTreePrefetchSizes,
+} from ${JSON.stringify(appRouteTreePrefetchPath)};\n`
+    : `import { createRouteTreePrefetch as __createRouteTreePrefetch } from ${JSON.stringify(appRouteTreePrefetchPath)};\n`
+}import {
+  configureRouteTreePrefetch as __configureRouteTreePrefetch,
+  readBuildPrefetchHints as __readBuildPrefetchHints,
+} from ${JSON.stringify(appRouteTreePrefetchPath)};
+// Every route tree (\`/_tree\`, and the segment data collectors that bundle
+// by it) is built with the app's config.
+__configureRouteTreePrefetch({
+  cacheComponents: ${cacheComponents},
+  prefetchInlining: ${JSON.stringify(prefetchInlining)},
+});
+import { createClientReferenceChunksManifest } from ${JSON.stringify(appClientReferenceManifestPath)};
+import { createRscRenderer } from ${JSON.stringify(rscRenderStreamPath)};
 
 // Each render takes a fresh client manifest: in development, its references
 // carry a new cache tag.
@@ -939,22 +1111,28 @@ const renderToReadableStream = createRscRenderer((model, options) =>
 const prerenderToReadableStream = (model, options) =>
   _prerender(model, __withClientReferenceChunks(_createClientManifest()), options);
 import { createElement } from "react";
-import { getNavigationContext as _getNavigationContext } from "next/navigation";
+import { getNavigationContext as _getNavigationContext } from "vinext/shims/navigation.react-server";
 import { configureMemoryCacheHandler as __configureMemoryCacheHandler } from "vinext/shims/cache-handler";
 import { getRequestExecutionContext as __getRequestExecutionContext } from "vinext/shims/request-context";
 import { shareIsolatePromise as __shareIsolatePromise } from ${JSON.stringify(isolateSharedPromisePath)};
-import { headersContextFromRequest, getDraftModeCookieHeader, getAndClearPendingCookies, consumeDynamicUsage, consumeInvalidDynamicUsageError, setHeadersAccessPhase } from "next/headers";
+import { headersContextFromRequest, getDraftModeCookieHeader, getAndClearPendingCookies, consumeDynamicUsage, consumeInvalidDynamicUsageError, setHeadersAccessPhase } from "vinext/shims/headers";
 import { mergeMetadata, resolveModuleMetadata, mergeViewport, resolveModuleViewport } from "vinext/metadata";
 ${
-  config?.nodeOpenTelemetryLoader
-    ? `import { register as __registerOpenTelemetryLoader } from "node:module";
+  hasServerActions
+    ? `import { resolveAppServerActionRuntimeId as __resolveServerActionRuntimeId } from ${JSON.stringify(appServerActionRuntimePath)};
+const __serverActionRuntimeMap = ${JSON.stringify(serverActionRuntimeMap)};
+`
+    : ""
+}${
+    config?.nodeOpenTelemetryLoader
+      ? `import { register as __registerOpenTelemetryLoader } from "node:module";
 const __openTelemetryLoaderKey = Symbol.for("vinext.openTelemetryLoader");
 if (process.env.VINEXT_PRERENDER !== "1" && !globalThis[__openTelemetryLoaderKey]) {
   globalThis[__openTelemetryLoaderKey] = true;
   __registerOpenTelemetryLoader("@opentelemetry/instrumentation/hook.mjs", import.meta.url);
 }`
-    : ""
-}
+      : ""
+  }
 ${middlewarePath ? `import { applyAppMiddleware as __applyAppMiddleware } from ${JSON.stringify(appMiddlewarePath)};` : ""}
 ${
   instrumentationPath
@@ -976,6 +1154,7 @@ ${
     : `import { createAppRscHandler } from "vinext/server/app-rsc-combined-handler";`
 }
 import { registerConfiguredCacheAdapters as __registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
+export { createConfiguredImageOptimizer as __createConfiguredImageOptimizer } from "virtual:vinext-image-adapters";
 import __pagesClientAssets from "virtual:vinext-pages-client-assets";
 ${
   actionOwners === undefined
@@ -991,23 +1170,36 @@ ${
 } from ${JSON.stringify(appRouteHandlerResponsePath)};`
     : ""
 }
-const __loadAppRouteHandlerDispatch = () => import(${JSON.stringify(appRouteHandlerDispatchPath)});
+import { memoizeModuleLoader as __memoizeModuleLoader } from ${JSON.stringify(memoizeModuleLoaderPath)};
+import { loadSsrEntry as __loadSsrEntry } from ${JSON.stringify(loadSsrEntryPath)};
+// Lazy loaders are memoized: the modules never change at runtime, and each
+// import() re-runs module resolution, a synchronous hooks-thread round trip
+// with ESM loader hooks registered (cloudflare/vinext#2663).
+const __loadSsrModuleInProduction = __memoizeModuleLoader(() => __loadSsrEntry());
+function __loadSsrModule() {
+  // The SSR entry bundles user code, so dev keeps the module runner's
+  // re-import for HMR. Gated on Vite's build mode rather than NODE_ENV, which
+  // a project may define as "production" under vite dev.
+  if (!import.meta.env.PROD) return __loadSsrEntry();
+  return __loadSsrModuleInProduction();
+}
+const __loadAppRouteHandlerDispatch = __memoizeModuleLoader(() => import(${JSON.stringify(appRouteHandlerDispatchPath)}));
 ${
   hasServerActions
-    ? `const __loadAppServerActionExecution = () => import(${JSON.stringify(appServerActionExecutionPath)});
-const __loadAppActionForwarding = () => import(${JSON.stringify(appActionForwardingPath)});
+    ? `const __loadAppServerActionExecution = __memoizeModuleLoader(() => import(${JSON.stringify(appServerActionExecutionPath)}));
+const __loadAppActionForwarding = __memoizeModuleLoader(() => import(${JSON.stringify(appActionForwardingPath)}));
 import { isolateServerReferenceLoads as __isolateServerReferenceLoads } from ${JSON.stringify(serverReferenceLoaderPath)};
 __isolateServerReferenceLoads();`
     : ""
 }
 ${
   (metadataRoutes?.length ?? 0) > 0
-    ? `const __loadMetadataRouteResponse = () => import(${JSON.stringify(metadataRouteResponsePath)});`
+    ? `const __loadMetadataRouteResponse = __memoizeModuleLoader(() => import(${JSON.stringify(metadataRouteResponsePath)}));`
     : ""
 }
 ${
   (metadataRoutes?.length ?? 0) > 0
-    ? `const __loadFileBasedMetadata = () => import(${JSON.stringify(fileBasedMetadataPath)});
+    ? `const __loadFileBasedMetadata = __memoizeModuleLoader(() => import(${JSON.stringify(fileBasedMetadataPath)}));
 async function __applyFileBasedMetadata(...args) {
   const { applyFileBasedMetadata } = await __loadFileBasedMetadata();
   return applyFileBasedMetadata(...args);
@@ -1035,17 +1227,20 @@ import {
 import { buildPageElements as __buildPageElements } from ${JSON.stringify(appPageElementBuilderPath)};
 import {
   dispatchAppPage as __dispatchAppPage,
+  resolveRouteParamMatchingAdmission as __resolveRouteParamMatchingAdmission,
 } from ${JSON.stringify(appPageDispatchPath)};
 ${
   cacheComponents
     ? `import {
   appPagePprRuntime as __appPagePprRuntime,
-  createAppPprFallbackShells as __createAppPprFallbackShells,
+  createAppPprRequestFallbackShells as __createAppPprRequestFallbackShells,
+  seedActionRerenderFromOwnShell as __seedActionRerenderFromOwnShell,
 } from ${JSON.stringify(appPagePprRuntimePath)};`
     : ""
 }
 import {
   isAppPageStaticParamsOnly as __isAppPageStaticParamsOnly,
+  resolveAppPageClosedParamNames as __resolveAppPageClosedParamNames,
   resolveAppPageGenerateStaticParamsSources as __resolveAppPageGenerateStaticParamsSources,
   validateAppPageRouteDynamicParams as __validateAppPageRouteDynamicParams,
 } from ${JSON.stringify(appPageRequestPath)};
@@ -1070,17 +1265,28 @@ import {
   appIsrHtmlKey as __isrHtmlKey,
   appIsrRscKey as __isrRscKey,
   appIsrRouteKey as __isrRouteKey,
+  appIsrStaticShellRscKey as __isrStaticShellRscKey,
   isrGet as __isrGet,
+  isrGetFallbackShell as __isrGetFallbackShell,
+  isrGetFallbackShellSegment as __isrGetFallbackShellSegment,
+  isrGetSegment as __isrGetSegment,
+  isrGetReadsFallbackShells as __isrGetReadsFallbackShells,
+  isrReadRouteTreeSkeleton as __isrReadRouteTreeSkeleton,
+  isrPageReadsFindOwnShells as __isrPageReadsFindOwnShells,
   isrSet as __isrSet,
+  isrSetFallbackShell as __isrSetFallbackShell,
   isrSetPrerenderedAppPage as __isrSetPrerenderedAppPage,
+  isrSetPrerenderedFallbackShell as __isrSetPrerenderedFallbackShell,
   isOnDemandRevalidateRequest as __isOnDemandRevalidateRequest,
   triggerBackgroundRegeneration as __triggerBackgroundRegeneration,
+  triggerFallbackShellRegeneration as __triggerFallbackShellRegeneration,
 } from ${JSON.stringify(isrCachePath)};
 // Import server-only state module to register ALS-backed accessors.
 import "vinext/navigation-state";
 import { reportRequestError as _reportRequestError } from "vinext/instrumentation";
 import { getSSRFontLinks as _getSSRFontLinks, getSSRFontStyles as _getSSRFontStylesGoogle, getSSRFontPreloads as _getSSRFontPreloadsGoogle } from "next/font/google";
 import { getSSRFontStyles as _getSSRFontStylesLocal, getSSRFontPreloads as _getSSRFontPreloadsLocal } from "next/font/local";
+import { getFontStylesheets as _getFontStylesheets } from ${JSON.stringify(appFontCssPath)};
 ${devFontOwners ? "" : `import __vinextFontOwners from ${JSON.stringify(FONT_OWNER_MANIFEST_ID)};`}
 function _getSSRFontStyles(owners) { return [..._getSSRFontStylesGoogle(owners), ..._getSSRFontStylesLocal(owners)]; }
 function _getSSRFontPreloads(owners) { return [..._getSSRFontPreloadsGoogle(owners), ..._getSSRFontPreloadsLocal(owners)]; }
@@ -1120,16 +1326,22 @@ function __getNavigationFontOwners(route, interceptionId) {
   return intercept ? [...(owners.route ?? []), ...intercept] : (owners.route ?? []);
 }`
 }
-function __getRouteFonts(owners) {
+// next.config's crossOrigin for the font stylesheets.
+const __fontCrossOrigin = ${JSON.stringify(crossOrigin ? { crossOrigin } : {})};
+async function __getRouteFonts(owners) {
   const styles = _getSSRFontStyles(owners);
   const preloads = _getSSRFontPreloads(owners);
   const links = _getSSRFontLinks(owners);
-  return styles.length > 0 || preloads.length > 0 || links.length > 0 ? { styles, preloads, links } : null;
+  // The stylesheets of the owners' font CSS modules (see plugins/font-css.ts).
+  const stylesheets = await _getFontStylesheets(owners);
+  return styles.length > 0 || preloads.length > 0 || links.length > 0 || stylesheets.length > 0
+    ? { styles, preloads, links, stylesheets, ...__fontCrossOrigin }
+    : null;
 }
 ${
   hasPagesDir
     ? `// Pages Router routes are loaded lazily from the SSR environment for internal prerender requests.
-import { matchPagesFallbackRoute as __matchPagesFallbackRoute, renderPagesFallback as __renderPagesFallback } from ${JSON.stringify(appPagesBridgePath)};`
+import { applyMiddlewareHeadersToStagedPagesApiResponse as __applyMiddlewareHeadersToStagedPagesApiResponse, matchPagesFallbackRoute as __matchPagesFallbackRoute, renderPagesFallback as __renderPagesFallback, renderPagesNotFound as __renderPagesNotFound } from ${JSON.stringify(appPagesBridgePath)};`
     : ""
 }
 
@@ -1143,12 +1355,16 @@ __configureMemoryCacheHandler({ cacheMaxMemorySize: ${JSON.stringify(cacheMaxMem
 import { createAppPrerenderStaticParamsResolver as __createAppPrerenderStaticParamsResolver } from ${JSON.stringify(appPrerenderStaticParamsPath)};
 import { ensureAppRouteModulesLoaded as __ensureRouteLoaded } from ${JSON.stringify(appRouteModuleLoaderPath)};
 import {
+  getResolvedClosedParamNames as __getResolvedClosedParamNames,
+  resolveAppParamMatchingPolicies as __resolveAppParamMatchingPolicies,
+} from ${JSON.stringify(appParamMatchingPath)};
+import {
   getRenderedConcreteUrlPathsForRoute as __getRenderedConcreteUrlPathsForRoute,
   initPregeneratedPathsFromGlobals as __initPregeneratedPathsFromGlobals,
 } from ${JSON.stringify(pregeneratedConcretePathsPath)};
 import "virtual:vinext-pregenerated-concrete-paths";
 
-const __draftModeSecret = ${JSON.stringify(draftModeSecret)};
+const __draftModeSecret = ${DRAFT_MODE_SECRET_REFERENCE} ?? "";
 
 __initPregeneratedPathsFromGlobals();
 
@@ -1262,6 +1478,25 @@ function __resolveRouteGenerateStaticParams(route) {
 
 // The parts of a route's static generation classification that come from its
 // module tree rather than its effective segment config.
+// The params a render of the route advertises as closed (see
+// resolveAppPageClosedParamNames). A not-found param matching's closed names
+// are read once the request's admission resolved the route's policy.
+function __resolveRouteClosedParamNames(route) {
+  if (!route.isDynamic || !route.params?.length) return [];
+  const segmentConfigBranches = __resolveRouteSegmentConfigBranches(route);
+  const segmentConfig = __resolveRouteSegmentConfig(route, segmentConfigBranches);
+  return __resolveAppPageClosedParamNames({
+    dynamicConfig: segmentConfig.dynamicConfig,
+    dynamicParamsConfig: segmentConfig.dynamicParamsConfig,
+    isProduction: process.env.NODE_ENV === "production",
+    isStaticGenerationEdgeRuntime: __resolveRouteStaticGeneration(route, segmentConfigBranches)
+      .isStaticGenerationEdgeRuntime,
+    paramMatchingClosedNames: __getResolvedClosedParamNames(route),
+    revalidateSeconds: segmentConfig.revalidateSeconds,
+    routeParamNames: route.params,
+  });
+}
+
 function __resolveRouteStaticGeneration(route, segmentConfigBranches) {
   const walkSegments = __collectAppPageStaticParamsWalkSegments({
     childrenSlot: route.childrenSlot,
@@ -1332,7 +1567,7 @@ ${metaRouteEntries.join(",\n")}
 export const __basePath = ${JSON.stringify(bp)};
 // Per-build capability used by Worker entries to authorize remote path
 // discovery. It is never included in responses or exposed to user modules.
-export const __prerenderSecret = ${JSON.stringify(prerenderSecret)};
+export const __prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? "";
 
 // Hoisted alongside __basePath so __fallbackRenderer / buildPageElements can
 // thread the configured trailingSlash flag through canonical URL rendering.
@@ -1392,7 +1627,7 @@ function __createFallbackRenderer() {
   appNotFoundModule: ${appNotFoundVar ?? "null"},
   metadataRoutes,
   ssrLoader() {
-    return import.meta.viteRsc.loadModule("ssr", "index");
+    return __loadSsrModule();
   },
   fontProviders: {
     buildFontLinkHeader: __buildAppPageFontLinkHeader,
@@ -1400,6 +1635,8 @@ function __createFallbackRenderer() {
     getFontLinks: _getSSRFontLinks,
     getFontPreloads: _getSSRFontPreloads,
     getFontStyles: _getSSRFontStyles,
+    getFontStylesheets: _getFontStylesheets,
+    fontCrossOrigin: __fontCrossOrigin.crossOrigin,
   },
   makeThenableParams,
   sanitizer: __sanitizeErrorForClient,
@@ -1423,16 +1660,16 @@ ${
 
 ${generateCdnPurgeRoutesRegistration(routes, metadataRoutes, config)}
 
-function matchRoute(url) {
-  return __routeMatcher.matchRoute(url);
+function matchRoute(url, excludedRoutes) {
+  return __routeMatcher.matchRoute(url, excludedRoutes);
 }
 
-function matchRequestRoute(url) {
-  return __routeMatcher.matchRequestRoute(url);
+function matchRequestRoute(url, excludedRoutes) {
+  return __routeMatcher.matchRequestRoute(url, excludedRoutes);
 }
 
-function matchRawRequestRoute(url) {
-  return __routeMatcher.matchRawRequestRoute(url);
+function matchRawRequestRoute(url, excludedRoutes) {
+  return __routeMatcher.matchRawRequestRoute(url, excludedRoutes);
 }
 
 /**
@@ -1450,7 +1687,7 @@ function hasInterceptionId(interceptionId) {
 async function buildPageElements(route, params, routePath, pageRequest, displayPathname = routePath, scriptNonce) {
   // Hydrate lazy page/route-handler modules before any synchronous read.
   await __ensureRouteLoaded(route, pageRequest.opts);
-  const routeFonts = __getRouteFonts(
+  const routeFonts = await __getRouteFonts(
     await __getNavigationFontOwners(
       route,
       pageRequest?.opts?.interceptPage != null ? (pageRequest.opts.interceptionId ?? null) : null,
@@ -1462,7 +1699,8 @@ async function buildPageElements(route, params, routePath, pageRequest, displayP
     params,
     routePath,
     displayPathname,
-    pageRequest,
+    // Read once the route's modules loaded: the segment config decides it.
+    pageRequest: { ...pageRequest, closedParamNames: __resolveRouteClosedParamNames(route) },
     globalErrorModule: ${globalErrorVar ? globalErrorVar : "null"},
     rootNotFoundModule: ${rootNotFoundVar ? rootNotFoundVar : "null"},
     rootForbiddenModule: ${rootForbiddenVar ? rootForbiddenVar : "null"},
@@ -1512,11 +1750,17 @@ export async function seedMemoryCacheFromPrerender(serverDir) {
     buildAppPageRscKey(pathname) {
       return __isrRscKey(pathname);
     },
+    buildAppPageStaticShellKey(pathname) {
+      return __isrStaticShellRscKey(pathname);
+    },
     buildAppRouteKey(pathname) {
       return __isrRouteKey(pathname);
     },
     writeAppPageEntry(key, data, metadata) {
       return __isrSetPrerenderedAppPage(key, data, metadata);
+    },
+    writeAppPageFallbackShellEntry(key, data, metadata) {
+      return __isrSetPrerenderedFallbackShell(key, data, metadata);
     },
     writeAppRouteEntry(key, data, policy) {
       return __isrSet(key, data, policy);
@@ -1551,7 +1795,79 @@ ${generateStaticParamsEntries.join("\n")}
 const rootParamNamesMap = {
 ${rootParamNameEntries.join("\n")}
 };
-
+${
+  prefetchInlining
+    ? `
+// Like Next.js's collectPrefetchHints (server/app-render/collect-segment-data.tsx),
+// measure each segment's gzip size from the page's own prerendered Flight
+// payload: it is decoded and its entries re-encoded, so no route module runs.
+async function __collectPrefetchHints({ pathname, pattern, rscData }) {
+  const match = matchRoute(pathname);
+  if (!match || match.route.pattern !== pattern || match.route.routeHandler) return null;
+  // The tree the segment data collector measured on the route's static
+  // shell or payload, by which every page of the route is bundled.
+  const __collected = __readBuildPrefetchHints(pattern);
+  if (__collected !== undefined) return __collected;
+  ${
+    cacheComponents
+      ? `// Under Cache Components a page without a static shell has no build
+  // tree, as Next.js's prefetch-hints.json has no entry for it: \`/_tree\`
+  // then disables prefetching (create-transport-tree-from-loader-tree.ts).
+  return null;`
+      : ""
+  }
+  await __ensureRouteLoaded(match.route);
+  const decoded = await __decodePrerenderedFlight(rscData);
+  const measuredSizes = await __measureAppRouteTreePrefetchSizes(
+    decoded,
+    async (model) => (await prerenderToReadableStream(model)).prelude,
+    { buildId: process.env.__VINEXT_BUILD_ID ?? null },
+  );
+  return __createRouteTreePrefetch(match.route, {
+    measuredSizes,
+    prefetchInlining: ${JSON.stringify(prefetchInlining)},
+  });
+}
+`
+    : `
+// Like Next.js's collectPrefetchHints with inlining off
+// (server/app-render/collect-segment-data.tsx, \`inlining === false\`): nothing
+// is measured, and the tree carries no inlining bits. The build still writes
+// it, so the page-global static-attempt hints reach every route.
+async function __collectPrefetchHints({ pathname, pattern }) {
+  const match = matchRoute(pathname);
+  if (!match || match.route.pattern !== pattern || match.route.routeHandler) return null;
+  const __collected = __readBuildPrefetchHints(pattern);
+  if (__collected !== undefined) return __collected;
+  await __ensureRouteLoaded(match.route);
+  return __createRouteTreePrefetch(match.route, { prefetchInlining: false });
+}
+`
+}
+// Like Next.js's collectSegmentData (export/routes/app-page.ts), split a page's
+// prerendered Flight payload into its segment prefetch responses, for a page
+// without Cache Components. Its entries are decoded and re-encoded, so no route
+// module runs; the module loads only when the build asks.
+async function __collectSegmentData({ pathname, pattern, rscData }) {
+  const match = matchRoute(pathname);
+  if (!match || match.route.pattern !== pattern || match.route.routeHandler) return null;
+  await __ensureRouteLoaded(match.route);
+  const { collectAppPageSegmentData } = await import(${JSON.stringify(appSegmentDataPath)});
+  return collectAppPageSegmentData(rscData.slice().buffer, {
+    params: match.params,
+    prerender: prerenderToReadableStream,
+    route: match.route,
+  });
+}
+// The route skeleton stored with a page's entry (its \`/_tree\` segment data):
+// the static shell's under Cache Components, else the page's RSC entry's.
+function __readRouteTreeSkeleton({ cachePathname, cleanPathname }) {
+  return __isrReadRouteTreeSkeleton(${
+    cacheComponents
+      ? "__isrStaticShellRscKey(cachePathname), true"
+      : "__isrRscKey(cleanPathname), false"
+  });
+}
 __setPagesClientAssets(__pagesClientAssets);
 export const __clientBuildFiles = __pagesClientAssets.clientBuildFiles ?? [];
 function __VINEXT_ACTION_OWNERS() { return ${actionOwners === undefined ? "__vinextActionOwners" : safeJsonStringify(actionOwners)}; }
@@ -1559,11 +1875,32 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   assetPrefix: __assetPrefix,
   basePath: __basePath,
   buildId: process.env.__VINEXT_BUILD_ID ?? null,
+  collectPrefetchHints: __collectPrefetchHints,
+  collectSegmentData: __collectSegmentData,
+  readRouteTreeSkeleton: __readRouteTreeSkeleton,
   ensureRouteLoaded: __ensureRouteLoaded,
+  resolveClosedParamNames: __resolveRouteClosedParamNames,
   async isDynamicParamsMiss(route, params, pathname) {
     if (!route.isDynamic) return false;
     const __segmentConfigBranches = __resolveRouteSegmentConfigBranches(route);
     const __segmentConfig = __resolveRouteSegmentConfig(route, __segmentConfigBranches);
+    ${
+      cacheComponents
+        ? `// A route's param matching policy decides as the dispatch does for its
+    // page (dynamicParams = false only gives its default mode): a not-found
+    // mode rejects the URL at routing. The handler runs this detached, as it
+    // runs the dynamicParams check, so the generators see no request.
+    const __paramMatchingAdmission = await __resolveRouteParamMatchingAdmission({
+      cacheComponents: true,
+      dynamicParamsConfig: __segmentConfig.dynamicParamsConfig,
+      generateStaticParams: __resolveRouteGenerateStaticParams(route),
+      params,
+      route,
+      run: (work) => work(),
+    });
+    if (__paramMatchingAdmission) return __paramMatchingAdmission.fallbackMode === "not-found";`
+        : ""
+    }
     if (!__isAppPageStaticParamsOnly(__segmentConfig.dynamicParamsConfig, process.env.NODE_ENV === "production")) {
       return false;
     }
@@ -1593,7 +1930,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   ${
     cacheComponents
       ? `createPprFallbackShells(route, params) {
-    return __createAppPprFallbackShells(route, params);
+    return __createAppPprRequestFallbackShells(route, params);
   },`
       : ""
   }
@@ -1603,7 +1940,11 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   isDev: process.env.NODE_ENV !== "production",
   draftModeSecret: __draftModeSecret,
   devForwardedMiddlewareContextKey: ${JSON.stringify(config?.devForwardedMiddlewareContextKey ?? null)},
-  async dispatchMatchedPage({
+  async dispatchMatchedPage(__pageArgs) {
+    const __fontOwners = await __getFontOwners(__pageArgs.route);
+    // Rebuilt for a fallback shell, so its callbacks render the shell's request.
+    function __createAppPageDispatchOptions(__dispatchArgs) {
+    const {
     bypassInterceptionContextCache,
     cachePathname,
     cleanPathname,
@@ -1632,16 +1973,16 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
     route,
     scriptNonce,
     searchParams,
+    regeneratesDataEntry,
     renderMode,
     renderWholeDocument,
-  }) {
+    } = __dispatchArgs;
     const PageComponent = route.page?.default;
     const __segmentConfigBranches = __resolveRouteSegmentConfigBranches(route);
     const __segmentConfig = __resolveRouteSegmentConfig(route, __segmentConfigBranches);
     const __staticGeneration = __resolveRouteStaticGeneration(route, __segmentConfigBranches);
     const __generateStaticParams = __resolveRouteGenerateStaticParams(route);
-    const __fontOwners = await __getFontOwners(route);
-    return __dispatchAppPage({
+    return {
       basePath: __basePath,
       bypassInterceptionContextCache,
       ensureRouteLoaded: __ensureRouteLoaded,
@@ -1661,12 +2002,14 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           isUncacheableRender: buildOptions?.isUncacheableRender === true,
           routeTreeOnlyPrefetchShell: buildOptions?.routeTreeOnlyPrefetchShell === true,
           mountedLayouts: buildOptions?.mountedLayouts ?? null,
+          usesFullTreeForNavigation: buildOptions?.usesFullTreeForNavigation === true,
           serveStreamingMetadata: buildOptions?.serveStreamingMetadata,
           placeStreamedMetadataInHead: buildOptions?.placeStreamedMetadataInHead === true,
           isProduction: process.env.NODE_ENV === "production",
           onHeadPrepared: buildOptions?.onHeadPrepared,
         }, displayPathname, scriptNonce);
       },
+      cachePathname,
       cleanPathname,
       displayPathname,
       clearRequestContext() {
@@ -1713,6 +2056,12 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       isRscRequest,
       isrDebug: __isrDebug,
       isrGet: __isrGet,
+      isrGetFallbackShell: __isrGetFallbackShell,
+      isrGetFallbackShellSegment: __isrGetFallbackShellSegment,
+      isrGetSegment: __isrGetSegment,
+      isrGetReadsFallbackShells: __isrGetReadsFallbackShells(),
+      isrPageReadsFindOwnShells: __isrPageReadsFindOwnShells(),
+      isrSetFallbackShell: __isrSetFallbackShell,
       isrFallbackShellHtmlKey: __isrFallbackShellHtmlKey,
       isrHtmlKey(pathname) {
         return __isrHtmlKey(pathname === cleanPathname ? cachePathname : pathname);
@@ -1726,9 +2075,15 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           requestedInterceptionId,
         );
       },
+      // A rewritten request's own key differs from its resolved pathname's,
+      // where the build stores the prerender it may read (cloudflare/vinext#3672).
+      isrRewriteTargetKey(artifact) {
+        if (cachePathname === cleanPathname) return null;
+        return artifact === "rsc" ? __isrRscKey(cleanPathname) : __isrHtmlKey(cleanPathname);
+      },
       isrSet: __isrSet,
       loadSsrHandler() {
-        return import.meta.viteRsc.loadModule("ssr", "index");
+        return __loadSsrModule();
       },
       middlewareContext,
       mountedSlotsHeader,
@@ -1749,7 +2104,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           route,
         });
       },
-      renderErrorBoundaryPage(renderErr, errorOrigin, renderParams = params, renderRoute = route, renderIsEdgeRuntime) {
+      renderErrorBoundaryPage(renderErr, errorOrigin, renderParams = params, renderRoute = route, renderIsEdgeRuntime, throwingLayoutIndex) {
         const __activeIntercept = findIntercept(
           interceptionPathname,
           interceptionContext,
@@ -1758,10 +2113,11 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
         return __fallbackRenderer.renderErrorBoundary(renderRoute, renderErr, isRscRequest, request, renderParams, scriptNonce, middlewareContext, {
           // The runtime dispatch resolved for the render: an interception's own.
           isEdgeRuntime: renderIsEdgeRuntime ?? __isEdgeRuntime(__segmentConfig.runtime),
+          routePathname: cleanPathname,
           sourcePageSegments: __activeIntercept?.slotKey === __SIBLING_PAGE_INTERCEPT_SLOT_KEY
             ? __activeIntercept.sourcePageSegments
             : null,
-        }, errorOrigin);
+        }, errorOrigin, throwingLayoutIndex);
       },
       renderHttpAccessFallbackPage(statusCode, opts, currentMiddlewareContext) {
         const __activeIntercept = findIntercept(
@@ -1804,12 +2160,21 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       scheduleBackgroundRegeneration(key, renderFn, errorContext) {
         __triggerBackgroundRegeneration(key, renderFn, errorContext);
       },
+      scheduleFallbackShellRegeneration(key, renderFn, errorContext) {
+        __triggerFallbackShellRegeneration(key, renderFn, errorContext);
+      },
       scriptNonce,
       searchParams,
       setNavigationContext,
+      regeneratesDataEntry,
       renderMode,
       renderWholeDocument,
-    });
+      withRequest(requestArgs) {
+        return __createAppPageDispatchOptions({ ...__dispatchArgs, ...requestArgs });
+      },
+    };
+    }
+    return __dispatchAppPage(__createAppPageDispatchOptions(__pageArgs));
   },
   async dispatchMatchedRouteHandler({
     bypassInterceptionContextCache,
@@ -1910,9 +2275,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
         __clearRequestContext();
       },
       contentType,
-      createServerManifest: _createServerManifest,
-      decodeAction: _decodeAction,
-      decodeFormState: _decodeFormState,
+      decodeAction,
+      decodeFormState,
       getAndClearPendingCookies,
       getDraftModeCookieHeader,
       forwardAction(__progressiveActionId) {
@@ -2003,6 +2367,26 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
     return __handleServerActionRscRequest({
       actionId,
       ensureRouteLoaded: __ensureRouteLoaded,
+      ${
+        cacheComponents
+          ? `seedActionRerenderResumeDataCache:
+        process.env.NODE_ENV === "production"
+          ? (actionRoute, actionParams) =>
+              __seedActionRerenderFromOwnShell({
+                cleanPathname,
+                isrDebug: __isrDebug,
+                isrGet: __isrGet,
+                isrGetFallbackShell: __isrGetFallbackShell,
+                isrGetReadsFallbackShells: __isrGetReadsFallbackShells(),
+                isrHtmlKey: __isrHtmlKey,
+                isrPageReadsFindOwnShells: __isrPageReadsFindOwnShells(),
+                isrRscKey: __isrRscKey,
+                params: actionParams,
+                route: actionRoute,
+              })
+          : undefined,`
+          : ""
+      }
       allowedOrigins: __allowedOrigins,
       basePath: __basePath,
       isEdgeRuntime: __actionIsEdgeRuntime,
@@ -2056,9 +2440,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       createRscOnErrorHandler(actionRequest, actionPathname, routePattern, overrides) {
         return createRscOnErrorHandler(actionRequest, actionPathname, routePattern, overrides);
       },
-      createServerManifest: _createServerManifest,
       createTemporaryReferenceSet,
-      decodeReply: _decodeReply,
+      decodeReply,
       dispatchRedirectRequest(redirectRequest) {
         return __appRscHandler(redirectRequest, undefined);
       },
@@ -2075,18 +2458,32 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
         return routes[sourceRouteIndex];
       },
       isRscRequest,
-      loadServerAction,
+      loadServerAction(actionReferenceId) {
+        // An action an Edge route's page dispatches runs in that route's
+        // Edge module copy (cloudflare/vinext#2935).
+        return loadServerAction(
+          __resolveServerActionRuntimeId(
+            actionReferenceId,
+            __actionIsEdgeRuntime,
+            __serverActionRuntimeMap,
+            import.meta.env.DEV,
+          ),
+        );
+      },
+      resolveServerActionReferenceId(actionReferenceId) {
+        return __resolveServerActionRuntimeId(
+          actionReferenceId,
+          __actionIsEdgeRuntime,
+          __serverActionRuntimeMap,
+          import.meta.env.DEV,
+        );
+      },
       validateActionReferences(__argumentActionIds) {
         return __areServerActionsOwnedByRoute(
           __VINEXT_ACTION_OWNERS(),
           __argumentActionIds,
           __actionMatch?.route.pattern ?? null,
         );
-      },
-      // Redirect targets are rendered as if the client had navigated to them,
-      // so they must route on the raw pathname a real request would use.
-      matchRoute(pathnameToMatch) {
-        return matchRequestRoute(pathnameToMatch);
       },
       maxActionBodySize: __MAX_ACTION_BODY_SIZE,
       maxActionBodySizeLabel: __MAX_ACTION_BODY_SIZE_LABEL,
@@ -2107,7 +2504,6 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       resolveRouteDynamicConfig(targetRoute) {
         return __resolveRouteDynamicConfig(targetRoute);
       },
-      resolveRouteRuntime: __resolveRouteRuntime,
       request,
       dispatchRedirectTargetRequest,
       sourceConfigHeaders,
@@ -2134,6 +2530,10 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           interceptUnauthorizedTreePositions: intercept.interceptUnauthorizedTreePositions,
           interceptErrors: intercept.interceptErrors,
           interceptErrorTreePositions: intercept.interceptErrorTreePositions,
+          interceptLayoutPageSlots: intercept.interceptLayoutPageSlots,
+          interceptLayoutSlots: intercept.interceptLayoutSlots,
+          interceptLayoutSlotModules: intercept.interceptLayoutSlotModules,
+          interceptBranchChildren: intercept.interceptBranchChildren,
           interceptNotFounds: intercept.interceptNotFounds,
           interceptNotFoundTreePositions: intercept.interceptNotFoundTreePositions,
           interceptSlotId: intercept.slotId,
@@ -2152,7 +2552,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       : ""
   }
   i18nConfig: __i18nConfig,
-  ${hasPagesDir ? `loadPrerenderPagesRoutes: __loadPrerenderPagesRoutes,` : ""}
+  ${hasPagesDir ? `loadPrerenderPagesRoutes: __loadPrerenderPagesRoutes,\n  loadPrerenderPagesBuildInfo: __loadPrerenderPagesBuildInfo,` : ""}
   ${
     (metadataRoutes?.length ?? 0) > 0
       ? `async getPrerenderMetadataRoutePaths(request) {
@@ -2224,6 +2624,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       interceptionRendersWholeInterceptingRoute: intercept.rendersWholeInterceptingRoute,
       interceptionRendersTargetLayouts: intercept.rendersTargetLayouts,
       interceptionRawRendersTargetLayouts: intercept.rawRendersTargetLayouts,
+      interceptingPageSegments: intercept.sourcePageSegments ?? null,
+      interceptingPageParams: { ...intercept.sourceMatchedParams, ...intercept.matchedParams },
       route,
       params: pickParams(route, intercept.sourceMatchedParams),
     };
@@ -2263,9 +2665,9 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       ? `async matchPagesRoute(pathname, request) {
     return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request);
   },
-  async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url }) {
+  async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(
-      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url },
+      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url },
       {
         async loadPagesEntry() {
           const __pagesEntry = await __ensureHybridPagesApplication();
@@ -2276,16 +2678,18 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
             ...__pagesEntry,
             ...(typeof __pagesEntry.handleApiRoute === "function"
               ? {
-                  handleApiRoute(stageRequest) {
-                    return dispatchPagesResponseStage(stageRequest, "api");
+                  async handleApiRoute(stageRequest, _url, _ctx, _origin, _runtime, _initialHeaders, middlewareResponseHeaders) {
+                    const response = await dispatchPagesResponseStage(stageRequest, "api");
+                    return __applyMiddlewareHeadersToStagedPagesApiResponse(response, middlewareResponseHeaders);
                   },
                 }
               : {}),
             ...(typeof __pagesEntry.renderPage === "function"
               ? {
-                  renderPage(stageRequest, pagesUrl) {
-                    const route = __pagesEntry.matchPageRoute?.(pagesUrl, stageRequest)?.route;
-                    return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesEntry.hasRequestAwareDocument, route?.runsInitialProps === true);
+                  renderPage(stageRequest, pagesUrl, _query, _ctx, _middlewareHeaders, renderOptions) {
+                    const excluded = renderOptions?.noFallbackRoutes?.length ? new Set(renderOptions.noFallbackRoutes) : undefined;
+                    const route = __pagesEntry.matchPageRoute?.(pagesUrl, stageRequest, excluded)?.route;
+                    return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesEntry.hasRequestAwareDocument, route?.runsInitialProps === true, renderOptions?.reportNoFallback ? { routes: renderOptions.noFallbackRoutes ?? [] } : undefined);
                   },
                 }
               : {}),
@@ -2296,10 +2700,19 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
         getDraftModeCookieHeader,
       }
     );
+  },
+  async renderPagesNotFound(request, pagesUrl) {
+    return __renderPagesNotFound(await __ensureHybridPagesApplication(), request, pagesUrl);
   },`
       : ""
   }
   rootParamNamesByPattern: rootParamNamesMap,
+  resolvePrerenderParamMatchingPolicies() {
+    return __resolveAppParamMatchingPolicies(routes, {
+      cacheComponents: ${cacheComponents},
+      ensureRouteLoaded: __ensureRouteLoaded,
+    });
+  },
   setNavigationContext,
   skipProxyUrlNormalize: ${JSON.stringify(config?.skipProxyUrlNormalize ?? false)},
   skipTrailingSlashRedirect: ${JSON.stringify(config?.skipTrailingSlashRedirect ?? false)},
@@ -2318,8 +2731,18 @@ export default {
 export default __appRscHandler;`
 }
 
+// A static import: a dynamic one fired while this module evaluates stays
+// pending on the module runner after the request that loaded it answers, and
+// rejects unhandled ("transport was disconnected") when the dev server closes
+// first. The channel module has no runtime imports, and the build already
+// emitted it as its own chunk.
+import { setDevShellValidationTransport as __setDevShellValidationTransport } from ${JSON.stringify(devShellValidationChannelPath)};
+
 if (import.meta.hot) {
   import.meta.hot.accept();
+  // Where this environment runs apart from the dev server (workerd), dev's
+  // shell validation sends its results over this module's HMR channel.
+  __setDevShellValidationTransport(import.meta.hot);
 }
 `;
 }

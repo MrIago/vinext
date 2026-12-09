@@ -34,6 +34,7 @@ import {
   VINEXT_CACHEABILITY_PROBE_HEADER,
   VINEXT_CACHEABILITY_PROBE_QUERY_PARAM,
   VINEXT_EXPECTED_WORKER_VERSION_HEADER,
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
   RSC_HEADER,
@@ -41,6 +42,8 @@ import {
 import { readTrustedPrerenderStateFromHeaders } from "./prerender-route-params.js";
 import { badRequestResponse } from "./http-error-responses.js";
 import { createWorkerRevalidationContext } from "./worker-revalidation-context.js";
+import { withCloudflarePlatform } from "./worker-cloudflare-platform.js";
+import { maybeGetSkewProtectionResponse } from "./skew-protection.js";
 import {
   createWorkerPrerenderDiscoveryContext,
   createWorkerPrerenderReadinessResponse,
@@ -51,17 +54,32 @@ import type {
   VinextRequestStageContext,
 } from "./multi-stage.js";
 import type { WorkerCacheabilityProbeRoute } from "./cacheability-request.js";
-import { consumeFrameworkRequestRoute, traceFrameworkRequest } from "./request-tracing.js";
+import {
+  consumeFrameworkRequestRoute,
+  getRequestReceivedTime,
+  traceFrameworkRequest,
+} from "./request-tracing.js";
 
 export type AppRequestStageEnv = Record<string, unknown>;
 type AppRequestStageContext = ExecutionContextLike & VinextRequestStageContext;
+
+/**
+ * The build's prerender secret, which rotates per build. A deployment adapter
+ * checks a request to one of its own framework endpoints against it, so only
+ * a request meant for this version passes (`@vinext/cloudflare`'s Response
+ * Store seed endpoint).
+ */
+export const requestStagePrerenderSecret: string | null = __prerenderSecret || null;
 
 const clientBuildFiles: ReadonlySet<string> = new Set(__clientBuildFiles);
 const assetPathPrefix = assetPrefixPathname(__assetPrefix);
 
 // An image source is served only as a public file, so it never renders a page.
-const rejectResponseStage: DispatchAppWorkerResponseStage = () =>
-  Promise.resolve(new Response(null, { status: 404 }));
+// It answers with the status the render would start from, which the image
+// endpoint keeps like Next.js' fetchInternalImage: a page is no image, and a
+// missing route is a 404.
+const rejectResponseStage: DispatchAppWorkerResponseStage = (_request, props) =>
+  Promise.resolve(new Response(null, { status: props.kind === "app-not-found" ? 404 : 200 }));
 
 export function handleRequestStage(
   request: Request,
@@ -69,11 +87,15 @@ export function handleRequestStage(
   ctx: AppRequestStageContext | undefined,
   dispatchResponseStage: DispatchAppWorkerResponseStage,
 ): Promise<Response> {
+  const skewed = maybeGetSkewProtectionResponse(request, env, ctx, "node");
+  if (skewed) return skewed;
   const originalRequest = request;
   const handleStage = async () => {
+    const receivedAt = getRequestReceivedTime();
     await __ensureInstrumentation(ctx);
     const url = new URL(request.url);
     return traceFrameworkRequest({
+      receivedAt,
       callback: () =>
         handleRequest(request, env, ctx, dispatchResponseStage, ctx?.assets).then((response) =>
           applyCdnResponseIdentityHeaders(response, originalRequest),
@@ -85,7 +107,9 @@ export function handleRequestStage(
       target: url.pathname + url.search,
     });
   };
-  return ctx ? runWithExecutionContext(ctx, handleStage) : handleStage();
+  const run = () => (ctx ? runWithExecutionContext(ctx, handleStage) : handleStage());
+  // Middleware reads getCloudflareContext() here, as in a single-stage Worker.
+  return withCloudflarePlatform(request, env, ctx, run, "node");
 }
 
 async function handleRequest(
@@ -195,8 +219,19 @@ async function handleRequest(
     props,
     options,
   ) => {
-    responseStageDispatched = true;
     const response = dispatchResponseStage(stageRequest, props, options);
+    // A Pages `fallback: false` rejection is internal transport: routing
+    // resumes and something else answers, which may never reach the response
+    // stage.
+    if (props.kind === "hybrid-pages" && props.noFallbackRoutes) {
+      return response.then((rendered) => {
+        if (!(rendered.status === 404 && rendered.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER))) {
+          responseStageDispatched = true;
+        }
+        return rendered;
+      });
+    }
+    responseStageDispatched = true;
     return props.kind === "app-full-request"
       ? response.then(consumeFrameworkRequestRoute)
       : response;

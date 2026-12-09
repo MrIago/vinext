@@ -2,47 +2,13 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {
-  resolvePrerenderPoolSize,
-  startPrerenderServerPool,
-} from "../packages/vinext/src/build/prerender-server-pool.js";
+import { startPrerenderServerPool } from "../packages/vinext/src/build/prerender-server-pool.js";
 
-describe("prerender server pool sizing", () => {
+// Pool sizing (worker count, renders in flight, retries) is covered in
+// tests/static-generation-schedule.test.ts.
+describe("prerender server pool", () => {
   afterEach(() => {
     vi.restoreAllMocks();
-  });
-
-  function mockMachine(cores: number, totalmem: number): void {
-    vi.spyOn(os, "availableParallelism").mockReturnValue(cores);
-    vi.spyOn(os, "totalmem").mockReturnValue(totalmem);
-  }
-
-  it("keeps small prerenders in the in-process server", () => {
-    mockMachine(16, 64 * 1024 * 1024 * 1024);
-
-    expect(resolvePrerenderPoolSize(47)).toBe(1);
-  });
-
-  it("caps by routes, cores, memory, and the explicit worker override", () => {
-    mockMachine(16, 64 * 1024 * 1024 * 1024);
-
-    expect(resolvePrerenderPoolSize(96, 2)).toBe(2);
-    expect(resolvePrerenderPoolSize(384)).toBe(8);
-
-    mockMachine(4, 64 * 1024 * 1024 * 1024);
-    expect(resolvePrerenderPoolSize(384)).toBe(3);
-
-    mockMachine(16, 2 * 1024 * 1024 * 1024);
-    expect(resolvePrerenderPoolSize(384)).toBe(1);
-
-    mockMachine(16, 2.5 * 1024 * 1024 * 1024);
-    expect(resolvePrerenderPoolSize(384)).toBe(2);
-  });
-
-  it("treats an explicit concurrency of 1 as opting out of the process pool", () => {
-    mockMachine(16, 64 * 1024 * 1024 * 1024);
-
-    expect(resolvePrerenderPoolSize(384, 1)).toBe(1);
   });
 
   function writeWorkerEntry(source: string): { dir: string; entry: string } {
@@ -160,6 +126,115 @@ describe("prerender server pool sizing", () => {
       try {
         await new Promise((resolve) => setTimeout(resolve, 100));
         expect(() => pool.assertHealthy()).toThrow(/exited unexpectedly .*code 42/);
+        // It exited on its own, so it isn't an out-of-memory kill.
+        expect(() => pool.assertHealthy()).toThrow(/Any error it printed is above\.$/);
+      } finally {
+        await pool.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // A worker can fail after the last response, before the build closes the
+  // pool; close() still notices that it exited on its own.
+  it("fails assertHealthy after close() for a worker that exited on its own", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "vinext:prerender-server-ready", port: 4127 });
+      setTimeout(() => process.exit(1), 10);
+    `);
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
+      // Block the event loop while the worker exits, so close() starts before
+      // the exit is observed.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+      await pool.close();
+      expect(() => pool.assertHealthy()).toThrow(/exited unexpectedly .*code 1/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails assertHealthy after close() for a worker that exited 0 on its own", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "vinext:prerender-server-ready", port: 4130 });
+      setTimeout(() => process.exit(0), 10);
+    `);
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+      await pool.close();
+      expect(() => pool.assertHealthy()).toThrow(/exited unexpectedly .*code 0/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails assertHealthy after close() for a worker killed by another signal", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "vinext:prerender-server-ready", port: 4129 });
+      setTimeout(() => process.kill(process.pid, "SIGTERM"), 10);
+    `);
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+      await pool.close();
+      expect(() => pool.assertHealthy()).toThrow(/signal SIGTERM/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("doesn't fail assertHealthy for workers that close() kills", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "vinext:prerender-server-ready", port: 4128 });
+      setInterval(() => {}, 1000);
+    `);
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
+      await pool.close();
+      expect(() => pool.assertHealthy()).not.toThrow();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("explains a worker that exits on an uncaught Next.js API signal", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "vinext:prerender-server-ready", port: 4125 });
+      setTimeout(() => process.exit(78), 25);
+    `);
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(() => pool.assertHealthy()).toThrow(
+          /code 78.*A Next\.js API that uses exceptions to signal framework behavior was uncaught/,
+        );
+      } finally {
+        await pool.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("suggests an out-of-memory kill for a worker killed by a signal", async () => {
+    const { dir, entry } = writeWorkerEntry(`
+      process.send({ type: "vinext:prerender-server-ready", port: 4126 });
+      setTimeout(() => process.kill(process.pid, "SIGKILL"), 25);
+    `);
+
+    try {
+      const pool = await startPrerenderServerPool(dir, 1, { entry });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(() => pool.assertHealthy()).toThrow(/signal SIGKILL.*out-of-memory kill/);
       } finally {
         await pool.close();
       }

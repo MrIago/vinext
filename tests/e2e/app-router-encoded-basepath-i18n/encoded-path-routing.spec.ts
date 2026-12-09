@@ -26,6 +26,19 @@ function getRawPath(
   });
 }
 
+test("matches the basePath root redirect like Next.js with i18n", async () => {
+  // Observed against real Next.js 16.2.7 (basePath + i18n, no trailingSlash):
+  // internal routes see the root after the default locale is inserted and
+  // stripped again, so only a basePath in another case still redirects.
+  const root = await getRawPath("/docs/?query=true");
+  expect(root.status).toBe(200);
+  expect(root.location).toBeUndefined();
+
+  const redirect = await getRawPath("/DOCS/?query=true");
+  expect(redirect.status).toBe(308);
+  expect(redirect.location).toBe("/docs?query=true");
+});
+
 test("preserves encoded params through basePath and default-locale rewrites", async ({
   request,
 }) => {
@@ -57,18 +70,23 @@ test("keeps encoded static values distinct behind basePath and i18n", async () =
   expect(alias.status).toBe(404);
 });
 
-test("keeps encoded aliases out of slash and config-header identity behind basePath", async () => {
+test("canonicalizes unreserved aliases for slash and config-header identity behind basePath", async () => {
   const literal = await getRawPath("/docs/about");
   expect(literal.status).toBe(200);
   expect(literal.headers["x-page-header"]).toBe("about-page");
 
   const alias = await getRawPath("/docs/%61bout");
-  expect(alias.status).toBe(404);
-  expect(alias.headers["x-page-header"]).toBeUndefined();
+  expect(alias.status).toBe(200);
+  expect(alias.headers["x-page-header"]).toBe("about-page");
 
   const slash = await getRawPath("/docs/%61bout/");
   expect(slash.status).toBe(308);
-  expect(slash.location).toBe("/docs/%61bout");
+  expect(slash.location).toBe("/docs/about");
+
+  // An encoded basePath segment is the basePath too.
+  const encodedBasePath = await getRawPath("/%64ocs/about");
+  expect(encodedBasePath.status).toBe(200);
+  expect(encodedBasePath.headers["x-page-header"]).toBe("about-page");
 });
 
 test("canonicalizes dot segments before App basePath, i18n, and config handling", async () => {
@@ -93,10 +111,14 @@ test("canonicalizes dot segments before App basePath, i18n, and config handling"
   }
 });
 
-test("honors encoded middleware rewrites behind basePath and i18n", async () => {
+// Middleware sees `/docs/%61dmin` as `/admin`, so its pathname guard blocks it.
+test("runs the middleware pathname guard for an unreserved alias behind basePath and i18n", async () => {
+  const literal = await getRawPath("/docs/admin");
+  expect(literal.status).toBe(403);
+
   const response = await getRawPath("/docs/%61dmin");
-  expect(response.status).toBe(200);
-  expect(response.body).toContain("Protected admin content");
+  expect(response.status).toBe(403);
+  expect(response.body).not.toContain("Protected admin content");
 });
 
 // Next.js' resolve-routes matches routes and files only for a pathname under
@@ -115,22 +137,22 @@ test("resolves nothing for middleware rewrites outside basePath", async () => {
   expect(control.body).toContain("About");
 });
 
-test("keeps config source literals distinct behind basePath and i18n", async () => {
+test("matches config sources through unreserved aliases behind basePath and i18n", async () => {
   const literalRewrite = await getRawPath("/docs/rewrite-about");
   expect(literalRewrite.status).toBe(200);
   expect(literalRewrite.body).toContain("About");
 
   const encodedRewrite = await getRawPath("/docs/%72ewrite-about");
-  expect(encodedRewrite.status).toBe(404);
-  expect(encodedRewrite.body).not.toContain("About");
+  expect(encodedRewrite.status).toBe(200);
+  expect(encodedRewrite.body).toContain("About");
 
   const literalRedirect = await getRawPath("/docs/old-about");
   expect(literalRedirect.status).toBe(308);
   expect(literalRedirect.location).toBe("/docs/about");
 
   const encodedRedirect = await getRawPath("/docs/%6Fld-about");
-  expect(encodedRedirect.status).toBe(404);
-  expect(encodedRedirect.location).toBeUndefined();
+  expect(encodedRedirect.status).toBe(308);
+  expect(encodedRedirect.location).toBe("/docs/about");
 });
 
 test("preserves raw redirect captures behind basePath and i18n", async () => {
@@ -171,25 +193,27 @@ test("runs an action redirect rewrite through the full pipeline behind basePath"
   ).toBe("preserved");
 });
 
-// Next.js reads the Pages locale from the raw pathname, so `/%66r/...` names no
-// locale: it 404s instead of reaching the `fr` page that middleware never ran
-// for. Static Pages segments keep the same raw identity.
-test("keeps encoded locale and static Pages aliases out of hybrid Pages routing", async () => {
-  const literal = await getRawPath("/docs/fr/pages-script-manual-nonce");
-  expect(literal.status).toBe(200);
-  expect(literal.headers["x-mw-ran"]).toBe("true");
-  expect(literal.body).toContain("<p>script-nonce</p>");
-
-  for (const pathname of [
-    "/docs/%66r/pages-script-manual-nonce",
-    "/docs/%2566r/pages-script-manual-nonce",
-    "/docs/%70ages-script-manual-nonce",
-    "/docs/fr/%70ages-script-manual-nonce",
+// Unreserved escapes are canonicalized before middleware, so `/%66r/...` is
+// the `fr` locale and `%70ages` the literal segment, and middleware runs for
+// them as for their literal spellings. A double-encoded locale names none.
+test("routes unreserved locale and static Pages aliases like their literal spellings", async () => {
+  for (const [alias, literalPathname] of [
+    ["/docs/%66r/pages-script-manual-nonce", "/docs/fr/pages-script-manual-nonce"],
+    ["/docs/fr/%70ages-script-manual-nonce", "/docs/fr/pages-script-manual-nonce"],
+    ["/docs/%70ages-script-manual-nonce", "/docs/pages-script-manual-nonce"],
   ]) {
-    const alias = await getRawPath(pathname);
-    expect(alias.status, pathname).toBe(404);
-    expect(alias.body, pathname).not.toContain("<p>script-nonce</p>");
+    const literal = await getRawPath(literalPathname);
+    expect(literal.status, literalPathname).toBe(200);
+    expect(literal.headers["x-mw-ran"], literalPathname).toBe("true");
+    const response = await getRawPath(alias);
+    expect(response.status, alias).toBe(200);
+    expect(response.headers["x-mw-ran"], alias).toBe("true");
+    expect(response.body, alias).toContain("<p>script-nonce</p>");
   }
+
+  const doubleEncoded = await getRawPath("/docs/%2566r/pages-script-manual-nonce");
+  expect(doubleEncoded.status).toBe(404);
+  expect(doubleEncoded.body).not.toContain("<p>script-nonce</p>");
 });
 
 test("decodes hybrid Pages params once behind basePath and i18n", async () => {
@@ -239,5 +263,22 @@ test("does not report URL-parser encoding as a hybrid Pages data rewrite", async
     expect(response.status, slug).toBe(200);
     expect(JSON.parse(response.body).pageProps, slug).toEqual({ params: { slug: expected } });
     expect(response.headers["x-nextjs-rewrite"], slug).toBeUndefined();
+  }
+});
+
+// Next.js router-server.ts sends a hybrid app's data miss to the App not-found
+// route: a 404 without the Pages-only JSON matched-path response.
+test("answers a hybrid data miss with a 404", async () => {
+  const html = (await getRawPath("/docs/pages-to-app/x")).body;
+  const buildId = html.match(/"buildId":"([^"]+)"/)?.[1];
+  expect(buildId).toBeTruthy();
+
+  for (const page of ["encoded-parity-missing", "fr/encoded-parity-missing"]) {
+    const response = await getRawPath(`/docs/_next/data/${buildId}/${page}.json`);
+    expect(response.status, page).toBe(404);
+    expect(response.headers["x-nextjs-matched-path"], page).toBeUndefined();
+    expect(response.headers["cache-control"], page).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
   }
 });

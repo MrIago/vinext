@@ -1,6 +1,6 @@
 import http from "node:http";
 import fsp from "node:fs/promises";
-import { createRequire } from "node:module";
+import Module, { createRequire } from "node:module";
 import path from "node:path";
 import { toSlash } from "pathslash";
 import { stripVTControlCharacters } from "node:util";
@@ -795,56 +795,66 @@ describe("App Router integration", () => {
   // Ported from Next.js: test/e2e/app-dir/parallel-routes-use-selected-layout-segment
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/parallel-routes-use-selected-layout-segment
 
-  it("useSelectedLayoutSegments('team') returns [] when slot page is at root", async () => {
-    // On /dashboard, @team/page.tsx is active — page at slot root means no child segments
+  // Probed against Next.js 16.4.6 (webpack and Turbopack): a slot's segments
+  // start at the slot directory's `(__SLOT__)` segment, so a slot root page
+  // selects `(__SLOT__)` itself, and a slot showing its default is one
+  // `__DEFAULT__` segment that useSelectedLayoutSegment() reports as null.
+  it("useSelectedLayoutSegments('team') returns the slot segment when slot page is at root", async () => {
+    // On /dashboard, @team/page.tsx is active
     const res = await fetch(`${baseUrl}/dashboard`);
     expect(res.status).toBe(200);
     const html = await res.text();
 
-    expect(JSON.parse(textContentByTestId(html, "team-segments"))).toEqual([]);
-    expect(textContentByTestId(html, "team-segment")).toBe("null");
+    expect(JSON.parse(textContentByTestId(html, "team-segments"))).toEqual(["(__SLOT__)"]);
+    expect(textContentByTestId(html, "team-segment")).toBe("(__SLOT__)");
   });
 
-  it("useSelectedLayoutSegments('analytics') returns [] when slot page is at root", async () => {
+  it("useSelectedLayoutSegments('analytics') returns the slot segment when slot page is at root", async () => {
     const res = await fetch(`${baseUrl}/dashboard`);
     expect(res.status).toBe(200);
     const html = await res.text();
 
-    expect(JSON.parse(textContentByTestId(html, "analytics-segments"))).toEqual([]);
+    expect(JSON.parse(textContentByTestId(html, "analytics-segments"))).toEqual(["(__SLOT__)"]);
   });
 
   it("useSelectedLayoutSegments('team') returns slot sub-route segments", async () => {
     // On /dashboard/members, @team/members/page.tsx is active
-    // useSelectedLayoutSegments("team") should return ["members"]
+    // useSelectedLayoutSegments("team") should return ["(__SLOT__)", "members"]
     const res = await fetch(`${baseUrl}/dashboard/members`);
     expect(res.status).toBe(200);
     const html = await res.text();
 
-    expect(JSON.parse(textContentByTestId(html, "team-segments"))).toEqual(["members"]);
+    expect(JSON.parse(textContentByTestId(html, "team-segments"))).toEqual([
+      "(__SLOT__)",
+      "members",
+    ]);
     expect(textContentByTestId(html, "team-segment")).toBe("members");
   });
 
   it("useSelectedLayoutSegment('team') returns the leaf segment for nested slot routes", async () => {
     // Mirrors Next.js @auth/reset/withEmail coverage:
-    // useSelectedLayoutSegments("team") should return ["members", "profile"],
+    // useSelectedLayoutSegments("team") should return ["(__SLOT__)", "members", "profile"],
     // while useSelectedLayoutSegment("team") should return "profile".
     const res = await fetch(`${baseUrl}/dashboard/members/profile`);
     expect(res.status).toBe(200);
     const html = await res.text();
 
     expect(html).toContain('data-testid="team-member-profile-page"');
-    expect(JSON.parse(textContentByTestId(html, "team-segments"))).toEqual(["members", "profile"]);
+    expect(JSON.parse(textContentByTestId(html, "team-segments"))).toEqual([
+      "(__SLOT__)",
+      "members",
+      "profile",
+    ]);
     expect(textContentByTestId(html, "team-segment")).toBe("profile");
   });
 
-  it("useSelectedLayoutSegments('analytics') returns [] when slot shows default on sub-route", async () => {
+  it("useSelectedLayoutSegments('analytics') returns the default segment when slot shows default on sub-route", async () => {
     // On /dashboard/members, @analytics shows default.tsx (no members page)
-    // useSelectedLayoutSegments("analytics") should return [] (fallback)
     const res = await fetch(`${baseUrl}/dashboard/members`);
     expect(res.status).toBe(200);
     const html = await res.text();
 
-    expect(JSON.parse(textContentByTestId(html, "analytics-segments"))).toEqual([]);
+    expect(JSON.parse(textContentByTestId(html, "analytics-segments"))).toEqual(["__DEFAULT__"]);
   });
 
   it("useSelectedLayoutSegments() (default children) still returns correct segments after migration", async () => {
@@ -1265,6 +1275,50 @@ describe("App Router integration", () => {
     expect(html).toContain('<html lang="en">');
   });
 
+  // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
+  // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
+  it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
+    // `script` is left out: Vite's dev transform middleware answers it first.
+    for (const dest of ["image", "font", "manifest", "style"]) {
+      for (const method of ["GET", "HEAD"]) {
+        // A next.config rule sets a public Cache-Control on this path.
+        const res = await fetch(`${baseUrl}/subresource-404/missing.png`, {
+          method,
+          headers: { "sec-fetch-dest": dest },
+        });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the not-found page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${baseUrl}/does-not-exist`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${baseUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${baseUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
+
+    // A matched route is not affected.
+    const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
+    expect(matched.status).toBe(200);
+    expect(matched.headers.get("content-type")).toContain("text/html");
+  });
+
   it("notFound() from Server Component returns 404", async () => {
     const res = await fetch(`${baseUrl}/notfound-test`);
     expect(res.status).toBe(404);
@@ -1393,7 +1447,9 @@ describe("App Router integration", () => {
     const { res, html } = await fetchHtml(baseUrl, "/missing-use-client-test");
     expect(res.status).toBe(500);
     // The error message should be clear and actionable
-    expect(html).toContain("usePathname()");
+    // The react-server next/navigation has no usePathname, like Next.js's
+    // navigation.react-server, and the "is not a function" error is rewritten.
+    expect(html).toContain("usePathname only works in Client Components");
     expect(html).toContain("Client Components");
     expect(html).toContain("use client");
     // Should NOT contain the actual page content (it errored before rendering)
@@ -1856,6 +1912,94 @@ describe("App Router integration", () => {
     expect(html).toMatch(/property="og:type".*content="website"/);
   });
 
+  // Next.js renders these in lib/metadata/metadata.tsx; pagination resolves
+  // against metadataBase like alternates (resolvePagination in resolve-basics.ts).
+  it("renders abstract, classification, link rel lists, pagination, facebook and pinterest metadata", async () => {
+    const res = await fetch(`${baseUrl}/metadata-extra-fields`);
+    expect(res.status).toBe(200);
+
+    const html = await res.text();
+    expect(html).toContain("<title>Metadata Extra Fields</title>");
+    for (const tag of [
+      '<meta name="abstract" content="Page abstract"/>',
+      '<meta name="classification" content="Page classification"/>',
+      '<link rel="archives" href="https://example.com/archives"/>',
+      '<link rel="assets" href="https://example.com/assets"/>',
+      '<link rel="bookmarks" href="https://example.com/bookmarks"/>',
+      '<link rel="bookmarks" href="https://example.com/bookmarks/2"/>',
+      '<link rel="prev" href="https://example.com/metadata-extra-fields?page=1"/>',
+      '<link rel="next" href="https://example.com/metadata-extra-fields?page=3"/>',
+      '<meta property="fb:app_id" content="12345678"/>',
+      '<meta property="fb:admins" content="120"/>',
+      '<meta property="fb:admins" content="122"/>',
+      '<meta property="pinterest-rich-pin" content="true"/>',
+    ]) {
+      expect(html, `missing ${tag}`).toContain(tag);
+    }
+  });
+
+  it("passes archives, assets, bookmarks and facebook admins to generateMetadata's parent as arrays", async () => {
+    // Next.js resolves them as it accumulates (resolveAsArrayOrUndefined,
+    // resolveFacebook in resolve-metadata.ts); the layout sets single strings.
+    const res = await fetch(`${baseUrl}/metadata-extra-fields/parent`);
+    expect(res.status).toBe(200);
+
+    // generateMetadata's tags may stream into the body as plain HTML
+    // (`<meta …>`) rather than render in the head (`<meta …/>`), so match
+    // the tags without their closing characters.
+    const html = await res.text();
+    expect(html).toContain(
+      '<meta name="parent-assets" content="https://example.com/layout-assets"',
+    );
+    expect(html).toContain('<meta name="parent-facebook-admins" content="100"');
+    expect(html).toContain('<link rel="assets" href="https://example.com/layout-assets"');
+    expect(html).toContain('<meta property="fb:admins" content="100"');
+  });
+
+  // Next.js resolves alternates, openGraph.url and images, twitter.images,
+  // pagination and itunes per segment, against that segment's own
+  // metadataBase (mergeMetadata in
+  // packages/next/src/lib/metadata/resolve-metadata.ts), so the page's
+  // metadataBase never moves the layout's URLs.
+  it("resolves a layout's metadata URLs against its own metadataBase", async () => {
+    const res = await fetch(`${baseUrl}/metadata-segment-base`);
+    expect(res.status).toBe(200);
+
+    const html = await res.text();
+    for (const tag of [
+      '<link rel="canonical" href="https://parent.example/metadata-segment-base"/>',
+      '<link rel="alternate" hrefLang="de-DE" href="https://parent.example/de/metadata-segment-base"/>',
+      '<meta property="og:url" content="https://parent.example/og"/>',
+      '<meta property="og:image" content="https://parent.example/og.png"/>',
+      '<meta name="twitter:image" content="https://parent.example/tw.png"/>',
+      '<link rel="prev" href="https://parent.example/metadata-segment-base?page=1"/>',
+      '<meta name="apple-itunes-app" content="app-id=123456789, app-argument=https://parent.example/app"/>',
+    ]) {
+      expect(html, `missing ${tag}`).toContain(tag);
+    }
+    expect(html).not.toMatch(/(?:href|content)="[^"]*https:\/\/child\.example/);
+  });
+
+  it("passes a layout's resolved metadata URLs to generateMetadata's parent", async () => {
+    const res = await fetch(`${baseUrl}/metadata-segment-base/parent`);
+    expect(res.status).toBe(200);
+
+    // generateMetadata's tags may stream into the body as plain HTML, so
+    // match them without their closing characters.
+    const html = await res.text();
+    for (const tag of [
+      '<meta name="parent-canonical" content="https://parent.example/metadata-segment-base/parent"',
+      '<meta name="parent-og-url" content="https://parent.example/og"',
+      '<meta name="parent-previous" content="https://parent.example/metadata-segment-base?page=1"',
+      '<meta name="parent-app-argument" content="https://parent.example/app"',
+      '<meta name="parent-og-image" content="https://parent.example/og.png"',
+      '<meta name="parent-twitter-image" content="https://parent.example/tw.png"',
+      '<link rel="canonical" href="https://parent.example/metadata-segment-base/parent"',
+    ]) {
+      expect(html, `missing ${tag}`).toContain(tag);
+    }
+  });
+
   it("renders viewport metadata (export const viewport) as head elements", async () => {
     const res = await fetch(`${baseUrl}/metadata-test`);
     expect(res.status).toBe(200);
@@ -2017,15 +2161,20 @@ describe("App Router integration", () => {
     expect(ts1![2]).not.toBe(ts2![2]);
   });
 
-  it("non-force-dynamic pages do not set no-store", async () => {
+  // Ported from Next.js: test/development/dev-cache-control/dev-cache-control.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/development/dev-cache-control/dev-cache-control.test.ts
+  // Every dev document and RSC payload is no-store, whatever the route config,
+  // so a back navigation never restores output from before the latest edit.
+  it("sends no-store for App Router documents and RSC payloads in development", async () => {
     const res = await fetch(`${baseUrl}/about`);
     expect(res.status).toBe(200);
-    const cacheControl = res.headers.get("cache-control");
-    // Normal pages should not have no-store
-    expect(cacheControl).toBeNull();
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const rsc = await fetch(`${baseUrl}/about`, { headers: { RSC: "1" } });
+    expect(rsc.status).toBe(200);
+    expect(rsc.headers.get("cache-control")).toBe("no-store");
   });
 
-  it("export const dynamic = 'force-static' sets long-lived Cache-Control", async () => {
+  it("export const dynamic = 'force-static' renders as STATIC with the dev no-store Cache-Control", async () => {
     const res = await fetch(`${baseUrl}/static-test`);
     expect(res.status).toBe(200);
 
@@ -2035,7 +2184,7 @@ describe("App Router integration", () => {
 
     // force-static should set s-maxage for indefinite caching
     const cacheControl = res.headers.get("cache-control");
-    expect(cacheControl).toContain("s-maxage=31536000");
+    expect(cacheControl).toBe("no-store");
     expect(res.headers.get("x-vinext-cache")).toBe("STATIC");
   });
 
@@ -2058,7 +2207,7 @@ describe("App Router integration", () => {
     expect(html).toContain('data-testid="error-dynamic-page"');
     // Should be treated as static — long-lived cache
     const cacheControl = res.headers.get("cache-control");
-    expect(cacheControl).toContain("s-maxage=31536000");
+    expect(cacheControl).toBe("no-store");
     expect(res.headers.get("x-vinext-cache")).toBe("STATIC");
   });
 
@@ -2245,8 +2394,7 @@ describe("App Router integration", () => {
 
     // revalidate=60 should set s-maxage=60 on first request (cache MISS)
     const cacheControl = res.headers.get("cache-control");
-    expect(cacheControl).toContain("s-maxage=60");
-    expect(cacheControl).toContain("stale-while-revalidate");
+    expect(cacheControl).toBe("no-store");
   });
 
   it("keeps a revalidate page that imports CSS cacheable", async () => {
@@ -2257,8 +2405,7 @@ describe("App Router integration", () => {
     expect(await res.text()).toContain('data-testid="revalidate-css-module"');
 
     const cacheControl = res.headers.get("cache-control");
-    expect(cacheControl).toContain("s-maxage=60");
-    expect(cacheControl).toContain("stale-while-revalidate");
+    expect(cacheControl).toBe("no-store");
   });
 
   it("applies revalidate exported from a layout to child pages", async () => {
@@ -2267,8 +2414,7 @@ describe("App Router integration", () => {
     expect(await res.text()).toContain('data-testid="layout-segment-config-revalidate"');
 
     const cacheControl = res.headers.get("cache-control");
-    expect(cacheControl).toContain("s-maxage=30");
-    expect(cacheControl).toContain("stale-while-revalidate");
+    expect(cacheControl).toBe("no-store");
   });
 
   it("applies dynamic = 'force-dynamic' exported from a layout to child pages", async () => {
@@ -2319,9 +2465,13 @@ describe("App Router integration", () => {
     const rscGlob = (rscEntries as string[]).join(",");
     const ssrGlob = (ssrEntries as string[]).join(",");
     const clientGlob = (clientEntries as string[]).join(",");
-    expect(rscGlob).toMatch(/app\/\*\*\/\*\.\{tsx,ts,jsx,js\}/);
-    expect(ssrGlob).toMatch(/app\/\*\*\/\*\.\{tsx,ts,jsx,js\}/);
-    expect(clientGlob).toMatch(/app\/\*\*\/\*\.\{tsx,ts,jsx,js\}/);
+    // `.ts` leaves skip TypeScript declaration files, which are never route
+    // modules (Next.js build/route-discovery.ts).
+    for (const entries of [rscEntries, ssrEntries, clientEntries]) {
+      expect(entries).toEqual(
+        expect.arrayContaining(["app/**/*.{tsx,jsx,js}", "app/**/!(.*|*.d).ts"]),
+      );
+    }
     expect(rscGlob).toContain("instrumentation.ts");
     expect(rscGlob).toContain("instrumentation-client.ts");
     expect(ssrGlob).toContain("instrumentation.ts");
@@ -2329,9 +2479,13 @@ describe("App Router integration", () => {
     expect(clientGlob).toContain("instrumentation.ts");
     expect(clientGlob).toContain("instrumentation-client.ts");
     // Pages Router modules render in ssr and hydrate in client, never in rsc.
-    expect(ssrEntries).toContain("pages/**/*.{tsx,ts,jsx,js}");
-    expect(clientEntries).toContain("pages/**/*.{tsx,ts,jsx,js}");
-    expect(rscEntries).not.toContain("pages/**/*.{tsx,ts,jsx,js}");
+    for (const entries of [ssrEntries, clientEntries]) {
+      expect(entries).toEqual(
+        expect.arrayContaining(["pages/**/*.{tsx,jsx,js}", "pages/**/!(.*|*.d).ts"]),
+      );
+    }
+    expect(rscEntries).not.toContain("pages/**/*.{tsx,jsx,js}");
+    expect(rscEntries).not.toContain("pages/**/!(.*|*.d).ts");
   });
 
   it("pre-includes framework dependencies in optimizeDeps.include to avoid late discovery", () => {
@@ -2416,7 +2570,7 @@ describe("App Router integration", () => {
     const res = await fetchRsc(baseUrl, "/actions", {
       method: "POST",
       headers: {
-        "x-rsc-action": "fake-action-id",
+        "x-rsc-action": "fake-action-id#missing",
         Origin: "not-a-url",
         Host: new URL(baseUrl).host,
       },
@@ -2430,16 +2584,16 @@ describe("App Router integration", () => {
     const res = await fetchRsc(baseUrl, "/actions", {
       method: "POST",
       headers: {
-        "x-rsc-action": "nonexistent-action",
+        "x-rsc-action": "nonexistent-action#missing",
         Origin: baseUrl,
         Host: new URL(baseUrl).host,
         "Content-Type": "text/plain",
       },
       body: "[]",
     });
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(409);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await res.text()).toBe("Server action not found.");
+    expect(await res.text()).toBe("Server Action unavailable.");
   });
 
   it("allows server action POST without Origin header (non-fetch navigation)", async () => {
@@ -2447,12 +2601,12 @@ describe("App Router integration", () => {
     const res = await fetchRsc(baseUrl, "/actions", {
       method: "POST",
       headers: {
-        "x-rsc-action": "nonexistent-action",
+        "x-rsc-action": "nonexistent-action#missing",
         "Content-Type": "text/plain",
       },
       body: "[]",
     });
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(409);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
   });
 
@@ -2514,7 +2668,7 @@ describe("App Router integration", () => {
         headers: { "Content-Type": "text/plain;charset=UTF-8", "Next-Action": actionId },
         body: JSON.stringify(["victim"]),
       });
-      expect(fetchAction.status).toBe(404);
+      expect(fetchAction.status).toBe(409);
       expect(fetchAction.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(await fetchAction.text()).not.toContain(secret);
 
@@ -2523,7 +2677,7 @@ describe("App Router integration", () => {
         headers: { "Content-Type": "text/plain", "x-rsc-action": actionId },
         body: JSON.stringify(["victim"]),
       });
-      expect(rscAction.status).toBe(404);
+      expect(rscAction.status).toBe(409);
       expect(rscAction.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(await rscAction.text()).not.toContain(secret);
 
@@ -2541,7 +2695,7 @@ describe("App Router integration", () => {
       if (actionId.endsWith("#$$hoist_0_readInlineRecord")) {
         expect(formAction.status).toBe(500);
       } else {
-        expect(formAction.status).toBe(404);
+        expect(formAction.status).toBe(409);
         expect(formAction.headers.get("x-nextjs-action-not-found")).toBe("1");
       }
       expect(await formAction.text()).not.toContain(secret);
@@ -2564,9 +2718,9 @@ describe("App Router integration", () => {
       headers: { Origin: baseUrl, Host: new URL(baseUrl).host },
       body,
     });
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(409);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await res.text()).toBe("Server action not found.");
+    expect(await res.text()).toBe("Server Action unavailable.");
   });
 
   // Next.js only runs Server Action handling for App pages, so a Route
@@ -2630,7 +2784,7 @@ describe("App Router integration", () => {
     const res = await fetchRsc(baseUrl, "/actions", {
       method: "POST",
       headers: {
-        "x-rsc-action": "nonexistent-action",
+        "x-rsc-action": "nonexistent-action#missing",
         Origin: baseUrl,
         Host: new URL(baseUrl).host,
       },
@@ -2638,9 +2792,9 @@ describe("App Router integration", () => {
       signal: AbortSignal.timeout(5_000),
     });
 
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(409);
     expect(res.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await res.text()).toBe("Server action not found.");
+    expect(await res.text()).toBe("Server Action unavailable.");
   });
 
   it("blocks server action POST with Origin 'null' (CSRF via sandboxed context)", async () => {
@@ -3004,7 +3158,7 @@ describe("App Router public files whose route starts with basePath in dev", () =
   });
 
   // Next.js routes `_next/data` by the raw page path, like the page request:
-  // an encoded locale names no locale and dynamic params decode once.
+  // a reserved-escaped spelling stays raw and dynamic params decode once.
   it("routes Pages data requests by the raw page path behind basePath and i18n", async () => {
     const html = await (await fetch(`${baseUrl}/docs/pages-to-app/x`)).text();
     const buildId = html.match(/"buildId":"([^"]+)"/)?.[1];
@@ -3017,18 +3171,20 @@ describe("App Router public files whose route starts with basePath in dev", () =
       expect((await res.json()).pageProps, page).toEqual({ params: { slug: "a%61" } });
     }
 
+    // Unreserved escapes are canonicalized at the request boundary, so
+    // `%66r` is the `fr` locale, `%70ages` the `pages` segment, and
+    // `_next/%64ata` the `_next/data` prefix, for middleware and routing alike.
     for (const page of ["%66r/pages-to-app/a", "%70ages-to-app/a"]) {
       const res = await fetch(dataUrl(page));
-      expect(res.status, page).toBeLessThan(500);
-      expect(await res.text(), page).not.toContain("pageProps");
+      expect(res.status, page).toBe(200);
+      expect((await res.json()).pageProps, page).toEqual({ params: { slug: "a" } });
     }
 
-    // An encoded `_next/data` prefix is an ordinary page path, as in production.
     const encodedPrefix = await fetch(
       `${baseUrl}/docs/_next/%64ata/${buildId}/pages-to-app/a.json`,
     );
-    expect(encodedPrefix.status).toBe(404);
-    expect(await encodedPrefix.text()).not.toContain("pageProps");
+    expect(encodedPrefix.status).toBe(200);
+    expect((await encodedPrefix.json()).pageProps).toEqual({ params: { slug: "a" } });
   });
 
   // Next.js parses every rewrite destination as a URL, so the static
@@ -3098,7 +3254,21 @@ describe("optional external store dependency warnings", () => {
       logger.warnOnce = (message) => logger.warn(message);
       let server: ViteDevServer | undefined;
       try {
-        expect(() => requireFromProject.resolve("use-sync-external-store/shim")).toThrow();
+        // The project doesn't install it. pnpm's bin shims put the
+        // workspace's hoisted packages (node_modules/.pnpm/node_modules) on
+        // NODE_PATH, where it is, and Node's require reads NODE_PATH while
+        // Vite's resolver doesn't; so the check runs without it. Node reads
+        // NODE_PATH once at startup, hence `_initPaths` around the check.
+        const originalNodePath = process.env.NODE_PATH;
+        const initPaths = () => (Module as unknown as { _initPaths(): void })._initPaths();
+        delete process.env.NODE_PATH;
+        initPaths();
+        try {
+          expect(() => requireFromProject.resolve("use-sync-external-store/shim")).toThrow();
+        } finally {
+          if (originalNodePath !== undefined) process.env.NODE_PATH = originalNodePath;
+          initPaths();
+        }
         server = await createServer({
           root,
           configFile: false,

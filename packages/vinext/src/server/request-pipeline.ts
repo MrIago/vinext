@@ -1,4 +1,6 @@
 import { hasBasePath, stripBasePath, removeTrailingSlash } from "../utils/base-path.js";
+import type { NextI18nConfig } from "../config/next-config.js";
+import { detectDomainLocale } from "../utils/domain-locale.js";
 import { INTERNAL_HEADERS, MIDDLEWARE_HEADER_PREFIX, VINEXT_INTERNAL_HEADERS } from "./headers.js";
 import { MIDDLEWARE_CACHE_HEADER } from "../utils/protocol-headers.js";
 import {
@@ -12,6 +14,8 @@ import {
 } from "./http-error-responses.js";
 import { isOpenRedirectShaped, repeatedSlashRedirectResponse } from "./open-redirect.js";
 import { createStaticFileSignal, type StaticFileSignalContext } from "./static-file-signal.js";
+import { resolvePublicFileUrlPathname } from "../utils/public-file-path.js";
+import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 
 export {
   getRepeatedSlashRedirect,
@@ -23,18 +27,20 @@ export { createStaticFileSignal };
 const PATHNAME_CANONICALIZATION_BASE = new URL("http://vinext.invalid/");
 
 /**
- * Apply the URL Standard's pathname canonicalization without decoding and
- * re-encoding ordinary percent escapes.
+ * Apply the URL Standard's pathname canonicalization plus RFC 3986
+ * unreserved-character normalization, without decoding and re-encoding other
+ * percent escapes.
  *
- * In particular, WHATWG URLs remove literal and percent-encoded dot segments
- * (`/%2e/about` becomes `/about`) while preserving unrelated spellings such
- * as `/%61bout`, `%2F`, `%5C`, and `%252F` byte-for-byte. Node request adapters
- * must do this before comparing raw route/config/basePath identity so those
- * comparisons agree with the `Request` that userland eventually receives.
+ * WHATWG URLs remove literal and percent-encoded dot segments (`/%2e/about`
+ * becomes `/about`); {@link decodePercentEncodedUnreserved} turns `/%61bout`
+ * into `/about`. Other spellings such as `%2F`, `%5C`, `%C3%A9`, and `%252F`
+ * are preserved byte-for-byte. Node request adapters must do this before
+ * comparing raw route/config/basePath identity so those comparisons agree with
+ * the `Request` that userland eventually receives.
  */
 export function canonicalizeRequestPathname(pathname: string): string {
   const url = new URL(PATHNAME_CANONICALIZATION_BASE);
-  url.pathname = pathname;
+  url.pathname = decodePercentEncodedUnreserved(pathname);
   return url.pathname;
 }
 
@@ -132,7 +138,8 @@ export { hasBasePath, stripBasePath };
 export type HeaderRecord = Record<string, string | string[]>;
 
 type ResolvePublicFileRouteOptions = {
-  cleanPathname: string;
+  /** The URL pathname, still encoded: the request's own or a rewrite destination. */
+  pathname: string;
   /** `requestHeaders` holds middleware's request-header override instructions. */
   middlewareContext: StaticFileSignalContext & { requestHeaders?: Headers | null };
   publicFiles: ReadonlySet<string>;
@@ -158,7 +165,8 @@ function isWellKnownPathname(pathname: string): boolean {
  * static-file signaling. Missing mutation targets continue through routing.
  */
 export function resolvePublicFileRoute(options: ResolvePublicFileRouteOptions): Response | null {
-  if (!options.publicFiles.has(options.cleanPathname)) return null;
+  const file = resolvePublicFileUrlPathname(options.pathname);
+  if (file === null || !options.publicFiles.has(file.routeKey)) return null;
   if (options.request.method !== "GET" && options.request.method !== "HEAD") {
     return methodNotAllowedResponse("GET, HEAD", {
       headers: options.middlewareContext.headers ?? undefined,
@@ -166,7 +174,7 @@ export function resolvePublicFileRoute(options: ResolvePublicFileRouteOptions): 
   }
   const { requestHeaders } = options.middlewareContext;
   return createStaticFileSignal(
-    options.cleanPathname,
+    file.urlPathname,
     options.middlewareContext,
     requestHeaders
       ? buildRequestHeadersFromMiddlewareResponse(options.request.headers, requestHeaders)
@@ -251,6 +259,63 @@ export function normalizeTrailingSlash(
   return new Response(null, {
     status: 308,
     headers: { Location: basePath + encodedPathname + search },
+  });
+}
+
+/**
+ * Next.js's priority basePath root redirect (`load-custom-routes.ts`): with
+ * `trailingSlash`, `/docs` → `/docs/`; without it, `/docs/` → `/docs`. Like
+ * other routes it matches case-insensitively and keeps the query.
+ *
+ * With i18n, Next matches internal routes after inserting the default locale
+ * and stripping it again (`resolve-routes.ts` `handleRoute`). So with
+ * `trailingSlash`, `/docs/<default locale>` matches as well, and so does
+ * `/docs/<default locale>/` under `skipProxyUrlNormalize` (`maybeAddTrailingSlash`
+ * does not restore the slash). Next then also matches `/docs/` itself, a
+ * redirect loop vinext does not reproduce. Without `trailingSlash`, a root
+ * under the exact basePath loses its slash on the way and never matches.
+ *
+ * `normalizeTrailingSlash` never redirects the root, and once basePath is
+ * stripped both spellings are `/`, so adapters call this with the pathname
+ * before basePath stripping.
+ */
+export function basePathRootRedirect(
+  pathname: string,
+  basePath: string,
+  trailingSlash: boolean,
+  search: string,
+  options: {
+    i18n?: NextI18nConfig | null;
+    hostname?: string | null;
+    skipProxyUrlNormalize?: boolean;
+  } = {},
+): Response | null {
+  if (!basePath) return null;
+  const lowerPathname = pathname.toLowerCase();
+  const lowerBasePath = basePath.toLowerCase();
+  const { i18n } = options;
+  const exactBasePath = hasBasePath(pathname, basePath);
+  let matches: boolean;
+  if (trailingSlash) {
+    const defaultLocale = i18n
+      ? (detectDomainLocale(i18n.domains, options.hostname ?? undefined)?.defaultLocale ??
+        i18n.defaultLocale)
+      : undefined;
+    const localeRoot =
+      defaultLocale === undefined ? undefined : `${lowerBasePath}/${defaultLocale.toLowerCase()}`;
+    matches =
+      lowerPathname === lowerBasePath ||
+      (localeRoot !== undefined &&
+        exactBasePath &&
+        (lowerPathname === localeRoot ||
+          (!!options.skipProxyUrlNormalize && lowerPathname === `${localeRoot}/`)));
+  } else {
+    matches = lowerPathname === `${lowerBasePath}/` && !(i18n && exactBasePath);
+  }
+  if (!matches) return null;
+  return new Response(null, {
+    status: 308,
+    headers: { Location: (trailingSlash ? `${basePath}/` : basePath) + search },
   });
 }
 
@@ -713,4 +778,47 @@ export function stripRequestUrlFragment(request: Request): Request {
   const signal = request.signal;
   const stripped = cloneRequestWithUrl(request, request.url.slice(0, hashIndex));
   return attachRequestCfMetadata(new Request(stripped, { signal }), request);
+}
+
+/**
+ * The URL {@link canonicalizeRequestUrl} gives a request: without its
+ * fragment, and with the pathname's unreserved escapes decoded.
+ */
+function canonicalRequestUrl(requestUrl: string): string {
+  const hashIndex = requestUrl.indexOf("#");
+  const unfragmentedUrl = hashIndex === -1 ? requestUrl : requestUrl.slice(0, hashIndex);
+  if (!unfragmentedUrl.includes("%")) return unfragmentedUrl;
+  const url = new URL(unfragmentedUrl);
+  const pathname = decodePercentEncodedUnreserved(url.pathname);
+  if (pathname === url.pathname) return unfragmentedUrl;
+  url.pathname = pathname;
+  return url.href;
+}
+
+/**
+ * The canonical URL, method, and headers of a GET or HEAD request, for
+ * cacheability admission, which reads only those and gives other methods no
+ * identity. Unlike {@link canonicalizeRequestUrl}, it never takes the body of
+ * the request it is given, which the caller still routes.
+ */
+export function canonicalRequestUrlView(request: Request): Request {
+  if (request.method !== "GET" && request.method !== "HEAD") return request;
+  const canonicalUrl = canonicalRequestUrl(request.url);
+  if (canonicalUrl === request.url) return request;
+  return new Request(canonicalUrl, { headers: request.headers, method: request.method });
+}
+
+/**
+ * Canonicalize a web `Request` at the request boundary: drop a `#fragment`
+ * ({@link stripRequestUrlFragment}) and decode percent-encoded unreserved
+ * pathname characters ({@link decodePercentEncodedUnreserved}), so
+ * middleware, config rules, routing, and handlers all observe one spelling.
+ */
+export function canonicalizeRequestUrl(request: Request): Request {
+  const canonicalUrl = canonicalRequestUrl(request.url);
+  if (canonicalUrl === request.url) return request;
+  // Read before cloning, and clone once; see stripRequestUrlFragment.
+  const signal = request.signal;
+  const canonical = cloneRequestWithUrl(request, canonicalUrl);
+  return attachRequestCfMetadata(new Request(canonical, { signal }), request);
 }

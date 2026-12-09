@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { handleResponseStage } from "../packages/vinext/src/server/pages-response-stage-entry.js";
 import {
+  isPagesResponseStageProps,
   PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER,
   PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+  type PagesPageResponseStageProps,
 } from "../packages/vinext/src/server/worker-stages.js";
 import {
   DefaultCdnCacheAdapter,
@@ -18,11 +20,14 @@ import {
   VINEXT_PRERENDER_READINESS_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { finalizePagesPreviewResponse } from "../packages/vinext/src/server/pages-page-handler.js";
+import { getCloudflarePlatform } from "../packages/vinext/src/shims/request-context.js";
 
 const stages = vi.hoisted(() => ({
   api: vi.fn(),
   ensureInstrumentation: vi.fn(),
-  getRuntimePageDataKind: vi.fn(() => "none"),
+  getRuntimePageDataKind: vi.fn(
+    (_url: string, _request: Request, _excluded?: ReadonlySet<string>): string => "none",
+  ),
   registerCacheAdapters: vi.fn(),
   registerImageOptimizer: vi.fn(),
   renderPage: vi.fn(),
@@ -65,6 +70,68 @@ describe("Pages Worker response stage", () => {
     stages.registerCacheAdapters.mockReset();
     stages.registerImageOptimizer.mockReset();
     stages.renderPage.mockReset();
+  });
+
+  it("owns the policy of a render past a rejecting fallback: false page by that render's route", async () => {
+    stages.getRuntimePageDataKind.mockImplementation((_url, _request, excluded) =>
+      excluded?.has("/[slug]") ? "server" : "static",
+    );
+    stages.renderPage.mockResolvedValue(new Response("catch-all"));
+
+    const response = await handleResponseStage(
+      new Request("https://example.com/unlisted"),
+      undefined,
+      undefined,
+      {
+        buildId: "test-build",
+        cacheability: { policyHeaders: null, probeMode: null, resolvedRoutePathname: "/unlisted" },
+        kind: "pages-page",
+        protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+        requestHost: "example.com",
+        renderOptions: { noFallbackRoutes: ["/[slug]"], reportNoFallback: true },
+        resolvedUrl: "/unlisted",
+        sharedAcrossHosts: false,
+        stagedHeaders: null,
+      },
+      dispatchRequestStage,
+      { cache: "shared" },
+    );
+
+    expect(response.headers.get(PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER)).toBe("request-time");
+  });
+
+  it("returns a fallback: false rejection to the request stage while probing", async () => {
+    // The request stage resumes routing on the rejection, so the probe
+    // envelope belongs to the route that answers, not the rejecting page.
+    stages.renderPage.mockResolvedValue(
+      new Response(null, { status: 404, headers: { "x-vinext-pages-no-fallback": "/[slug]" } }),
+    );
+
+    const response = await handleResponseStage(
+      new Request("https://example.com/unlisted"),
+      undefined,
+      undefined,
+      {
+        buildId: "test-build",
+        cacheability: {
+          policyHeaders: null,
+          probeMode: "probe",
+          resolvedRoutePathname: "/unlisted",
+        },
+        kind: "pages-page",
+        protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+        requestHost: "example.com",
+        renderOptions: { reportNoFallback: true },
+        resolvedUrl: "/unlisted",
+        sharedAcrossHosts: false,
+        stagedHeaders: null,
+      },
+      dispatchRequestStage,
+      { cache: "bypass" },
+    );
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("x-vinext-pages-no-fallback")).toBe("/[slug]");
   });
 
   it("stamps trusted request-time policy ownership from loaded Pages modules", async () => {
@@ -208,6 +275,42 @@ describe("Pages Worker response stage", () => {
     );
     const stagedHeaders = stages.renderPage.mock.calls[0]?.[4] as Headers;
     expect([...stagedHeaders]).toEqual([]);
+  });
+
+  // The prerender's not-found endpoint asks the response stage for the 404
+  // page itself, the way `next build` prerenders `/404` without routing.
+  it.each([
+    { notFoundPage: true, status: 200 },
+    { notFoundPage: "yes", status: 400 },
+  ])("transports the 404-page render option ($notFoundPage)", async ({ notFoundPage, status }) => {
+    stages.renderPage.mockResolvedValue(new Response("custom 404"));
+    const renderOptions = { notFoundPage, originalUrl: "/fr/404" };
+
+    const response = await handleResponseStage(
+      new Request("https://example.com/fr/404"),
+      undefined,
+      undefined,
+      {
+        buildId: "test-build",
+        cacheability: { policyHeaders: null, probeMode: null, resolvedRoutePathname: "/fr/404" },
+        kind: "pages-page",
+        protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+        requestHost: "example.com",
+        renderOptions: renderOptions as never,
+        resolvedUrl: "/fr/404",
+        sharedAcrossHosts: false,
+        stagedHeaders: null,
+      },
+      dispatchRequestStage,
+      { cache: "bypass" },
+    );
+
+    expect(response.status).toBe(status);
+    if (status === 400) {
+      expect(stages.renderPage).not.toHaveBeenCalled();
+    } else {
+      expect(stages.renderPage.mock.calls[0]?.[5]).toEqual(renderOptions);
+    }
   });
 
   it.each([undefined, true])(
@@ -511,6 +614,8 @@ describe("Pages Worker response stage", () => {
       "https://example.com",
       "node",
       expect.any(Headers),
+      undefined,
+      undefined,
     );
     expect(stages.renderPage).not.toHaveBeenCalled();
   });
@@ -820,6 +925,28 @@ describe("Pages Worker response stage", () => {
     expect(stages.renderPage).not.toHaveBeenCalled();
   });
 
+  // A Response Store data entry replays the stored props of the build that
+  // wrote it; one from an older protocol is incompatible, not invalid.
+  it("rejects a previous protocol's response-stage props as incompatible", async () => {
+    const response = await handleResponseStage(
+      new Request("https://example.com/page"),
+      undefined,
+      undefined,
+      {
+        buildId: "test-build",
+        kind: "pages-page",
+        protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION - 1,
+        requestHost: "example.com",
+        resolvedUrl: "/page",
+      } as unknown as Parameters<typeof handleResponseStage>[3],
+      dispatchRequestStage,
+      { cache: "shared" },
+    );
+
+    expect(response.status).toBe(409);
+    expect(stages.renderPage).not.toHaveBeenCalled();
+  });
+
   it("rejects a response-stage host mismatch before rendering", async () => {
     const response = await handleResponseStage(
       new Request("https://second.example/page"),
@@ -874,5 +1001,109 @@ describe("Pages Worker response stage", () => {
     const reconstructed = stages.renderPage.mock.calls[0]?.[4] as Headers;
     expect(reconstructed.get("content-security-policy")).toBe("script-src 'nonce-stage'");
     expect(reconstructed.getSetCookie()).toEqual(["first=one; Path=/", "second=two; Path=/"]);
+  });
+});
+
+describe("Pages response stage props", () => {
+  const props = (renderOptions: Record<string, unknown>) => ({
+    buildId: "test-build",
+    cacheability: { policyHeaders: null, probeMode: null, resolvedRoutePathname: "/unlisted" },
+    kind: "pages-page",
+    protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+    requestHost: "example.com",
+    renderOptions,
+    resolvedUrl: "/unlisted",
+    sharedAcrossHosts: false,
+    stagedHeaders: null,
+  });
+
+  it("carries the fallback: false routes a render resumes past", () => {
+    expect(
+      isPagesResponseStageProps(props({ noFallbackRoutes: ["/[slug]"], reportNoFallback: true })),
+    ).toBe(true);
+    expect(isPagesResponseStageProps(props({ noFallbackRoutes: [1] }))).toBe(false);
+    expect(isPagesResponseStageProps(props({ noFallbackRoutes: "/[slug]" }))).toBe(false);
+    expect(isPagesResponseStageProps(props({ reportNoFallback: "yes" }))).toBe(false);
+  });
+});
+
+describe("Pages response stage Cloudflare platform", () => {
+  function pageProps(): PagesPageResponseStageProps {
+    return {
+      buildId: "test-build",
+      cacheability: { policyHeaders: null, probeMode: null, resolvedRoutePathname: "/geo" },
+      kind: "pages-page" as const,
+      protocolVersion: PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+      requestHost: "example.com",
+      renderOptions: null,
+      resolvedUrl: "/geo",
+      sharedAcrossHosts: false,
+      stagedHeaders: null,
+    };
+  }
+
+  /** A response-stage request the way the Workers Cache adapter restores it: `cf` behind an accessor. */
+  function restoredRequest(cf: unknown) {
+    const request = new Request("https://example.com/geo");
+    let reads = 0;
+    Object.defineProperty(request, "cf", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        reads++;
+        return cf;
+      },
+    });
+    return { reads: () => reads, request };
+  }
+
+  beforeEach(() => {
+    setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+    stages.renderPage.mockReset();
+  });
+
+  it("gives a Worker response stage the client's cf and the bindings, reading cf only when asked", async () => {
+    const cf = { colo: "GRU", country: "BR" };
+    const env = { KV: "binding" };
+    const { reads, request } = restoredRequest(cf);
+    let seen: { cf: unknown; env: unknown; readsBeforeCf: number } | null = null;
+    stages.renderPage.mockImplementation(async () => {
+      const platform = getCloudflarePlatform();
+      const readsBeforeCf = reads();
+      seen = { env: platform?.env, readsBeforeCf, cf: platform?.cf };
+      return new Response("geo");
+    });
+
+    await handleResponseStage(
+      request,
+      env,
+      { hostRuntime: "worker", waitUntil() {}, passThroughOnException() {} },
+      pageProps(),
+      dispatchRequestStage,
+      { cache: "bypass" },
+    );
+
+    // Reading the platform must not read `cf`: the Workers Cache adapter keeps
+    // a response out of the shared cache once the application reads it.
+    expect(seen).toEqual({ cf, env, readsBeforeCf: 0 });
+  });
+
+  it("gives a Node host's response stage no Cloudflare platform", async () => {
+    let platform: unknown = "unset";
+    stages.renderPage.mockImplementation(async () => {
+      platform = getCloudflarePlatform();
+      return new Response("geo");
+    });
+
+    await handleResponseStage(
+      restoredRequest({ country: "BR" }).request,
+      { KV: "binding" },
+      { waitUntil() {} },
+      pageProps(),
+      dispatchRequestStage,
+      { cache: "bypass" },
+    );
+
+    expect(platform).toBeNull();
   });
 });

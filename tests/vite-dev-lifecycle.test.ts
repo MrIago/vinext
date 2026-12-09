@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { getLockfilePath, readLockfile } from "../packages/vinext/src/server/dev-lockfile.js";
 import { supportsNativeCommandLock } from "../packages/vinext/src/utils/vite-version.js";
+import { sendSignal, spawnNode } from "./signals.js";
 
 const originalArgv = process.argv;
 const VITE_CLI_PATH = path.join(path.dirname(fileURLToPath(import.meta.resolve("vite"))), "cli.js");
@@ -60,11 +61,7 @@ async function waitFor<T>(read: () => T | undefined, timeoutMs = 20_000): Promis
 }
 
 function startViteDev(root: string, args: string[] = [], env?: NodeJS.ProcessEnv) {
-  const proc = spawn(process.execPath, [VITE_CLI_PATH, "dev", "--port", "0", ...args], {
-    cwd: root,
-    env,
-    stdio: "pipe",
-  });
+  const proc = spawnNode([VITE_CLI_PATH, "dev", "--port", "0", ...args], { cwd: root, env });
   let output = "";
   proc.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
   proc.stderr?.on("data", (chunk: Buffer) => (output += chunk.toString()));
@@ -364,7 +361,12 @@ export default { plugins: [
         `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
 import { createServer } from "vite";
 ${unusedReservation ? "const unused = vinext();" : ""}
-export default { plugins: [
+export default {
+  // node_modules links to the repository's, so Vite's default cache would be
+  // the dependency optimizer cache every other Vite process in the run
+  // writes at the same time; this project's servers keep their own.
+  cacheDir: ${JSON.stringify(path.join(root, ".vite"))},
+  plugins: [
   { name: "nested-before-vinext", enforce: "pre", config: { order: "pre", async handler(config) {
     if (process.env.VINEXT_NESTED_CONFIG_TEST === "1") return;
     if (config.__vinextDevCliLifecycle) throw new Error("Outer config claimed before the nested config hook");
@@ -451,7 +453,7 @@ export default { plugins: [vinext(), {
     child = dev.proc;
     await dev.listening;
     const exited = new Promise<void>((resolve) => child!.once("exit", () => resolve()));
-    child.kill("SIGTERM");
+    sendSignal(child, "SIGTERM");
     await exited;
     expect(fs.readFileSync(path.join(root, "close-hook-ok"), "utf-8")).toBe("ok");
     expect(dev.output()).not.toContain("Close hook lost CLI ownership");

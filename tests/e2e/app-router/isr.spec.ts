@@ -249,15 +249,16 @@ test.describe("App Router ISR", () => {
     expect(cc).toContain("stale-while-revalidate");
   });
 
-  // Next.js answers an encoded spelling of a static sibling from the entry its
-  // prerender cached under the decoded path. Without a recorded prerender the
-  // raw match renders, and never under the static sibling's entry.
-  test("answers an encoded static route spelling with the raw match", async ({ request }) => {
+  // An unreserved escape is canonicalized at the request boundary, so an
+  // encoded spelling of a static sibling is that static sibling.
+  test("answers an encoded static route spelling with the static route", async ({ request }) => {
     await resetIsrPath(request, "/route-cache-identity/about");
 
     const encoded = await request.get(`${baseUrl()}/route-cache-identity/%61bout`);
     expect(encoded.status()).toBe(200);
-    expect(await encoded.text()).toMatch(/CACHE_IDENTITY_CATCH_ALL:(?:<!-- -->)?about/);
+    const encodedHtml = await encoded.text();
+    expect(encodedHtml).toContain("CACHE_IDENTITY_STATIC_PAGE");
+    expect(encodedHtml).not.toContain("CACHE_IDENTITY_CATCH_ALL:");
 
     const literal = await waitForCacheHit(request, "/route-cache-identity/about");
     expect(await literal.text()).toContain("CACHE_IDENTITY_STATIC_PAGE");
@@ -320,29 +321,26 @@ test.describe("App Router ISR", () => {
     const staticPath = "/route-handler-cache-identity/about";
     await resetIsrPath(request, staticPath);
 
-    const attacker = await request.get(`${baseUrl()}/route-handler-cache-identity/%61bout`);
-    expect(attacker.status()).toBe(200);
-    expect(await attacker.text()).toBe(
-      "CACHE_IDENTITY_ROUTE_CATCH_ALL:about:/route-handler-cache-identity/%61bout",
-    );
-    expect(attacker.headers()["cache-control"]).toContain("no-store");
+    // `%61` is canonicalized to `a`, so the request is the static handler's.
+    const encoded = await request.get(`${baseUrl()}/route-handler-cache-identity/%61bout`);
+    expect(encoded.status()).toBe(200);
+    expect(await encoded.text()).toBe("CACHE_IDENTITY_STATIC_ROUTE_HANDLER");
 
     const victim = await waitForCacheHit(request, staticPath);
     expect(await victim.text()).toBe("CACHE_IDENTITY_STATIC_ROUTE_HANDLER");
   });
 
-  test("does not share differently spelled paths for one dynamic route handler", async ({
-    request,
-  }) => {
+  // The unreserved `%61` is canonicalized at the request boundary, so the
+  // handler observes one spelling and both requests share one entry.
+  test("canonicalizes an unreserved escape before a dynamic route handler", async ({ request }) => {
     const decodedPath = "/route-handler-cache-identity/dynamic/alpha";
     await resetIsrPath(request, decodedPath);
 
     const encoded = await request.get(`${baseUrl()}/route-handler-cache-identity/dynamic/%61lpha`);
     expect(encoded.status()).toBe(200);
     expect(await encoded.text()).toBe(
-      "CACHE_IDENTITY_ROUTE_CATCH_ALL:dynamic:alpha:/route-handler-cache-identity/dynamic/%61lpha",
+      "CACHE_IDENTITY_ROUTE_CATCH_ALL:dynamic:alpha:/route-handler-cache-identity/dynamic/alpha",
     );
-    expect(encoded.headers()["cache-control"]).toContain("no-store");
 
     const decoded = await waitForCacheHit(request, decodedPath);
     expect(await decoded.text()).toBe(
@@ -365,6 +363,30 @@ test.describe("App Router ISR", () => {
     expect(await destination.text()).toBe(
       "CACHE_IDENTITY_ROUTE_CATCH_ALL:rewrite:/route-handler-cache-identity/rewrite",
     );
+  });
+
+  // Next.js sends a Route Handler's explicit Cache-Control unchanged
+  // (packages/next/src/build/templates/app-route.ts), also when the request
+  // path differs from the cache path (cloudflare/vinext#4745).
+  test("keeps a rewritten route handler's own Cache-Control", async ({ request }) => {
+    const rewritten = await request.get(`${baseUrl()}/route-cache-rewrite/immutable/a`);
+    expect(rewritten.status()).toBe(200);
+    expect(await rewritten.text()).toBe(
+      "CACHE_IDENTITY_IMMUTABLE_ROUTE:/route-cache-rewrite/immutable/a",
+    );
+    expect(rewritten.headers()["cache-control"]).toBe("public, max-age=31536000, immutable");
+
+    const encoded = await request.get(`${baseUrl()}/route-handler-cache-identity/immutable/%61`);
+    expect(await encoded.text()).toBe(
+      "CACHE_IDENTITY_IMMUTABLE_ROUTE:/route-handler-cache-identity/immutable/%61",
+    );
+    expect(encoded.headers()["cache-control"]).toBe("public, max-age=31536000, immutable");
+
+    const destination = await request.get(`${baseUrl()}/route-handler-cache-identity/immutable/a`);
+    expect(await destination.text()).toBe(
+      "CACHE_IDENTITY_IMMUTABLE_ROUTE:/route-handler-cache-identity/immutable/a",
+    );
+    expect(destination.headers()["cache-control"]).toBe("public, max-age=31536000, immutable");
   });
 
   test("keeps query-selected rewrite destinations in distinct cache entries", async ({
@@ -471,17 +493,6 @@ test.describe("App Router ISR", () => {
       `${baseUrl()}/metadata-static-params-multi/private/public/opengraph-image`,
     );
     expect(incompleteParamsImage.status()).toBe(404);
-
-    const emptyOptionalImage = await request.get(
-      `${baseUrl()}/metadata-static-params-optional/opengraph-image`,
-    );
-    expect(emptyOptionalImage.status()).toBe(200);
-    expect(await emptyOptionalImage.text()).toBe("EMPTY OPTIONAL");
-
-    const omittedOptionalImage = await request.get(
-      `${baseUrl()}/metadata-static-params-optional-missing/opengraph-image`,
-    );
-    expect(omittedOptionalImage.status()).toBe(404);
 
     const privatePage = await request.get(`${baseUrl()}/metadata-static-params/unlisted-draft`);
     expect(privatePage.status()).toBe(404);
@@ -1239,7 +1250,7 @@ test.describe("unstable_cache data cache (OpenNext compat)", () => {
         bytes: "ok",
       });
       expect(reads.cookies.message).toContain(
-        "`request.cookies` cannot be called inside a function cached with `unstable_cache()`",
+        "`request.cookies` can't be read inside `unstable_cache()`",
       );
     }
 

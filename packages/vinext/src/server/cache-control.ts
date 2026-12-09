@@ -4,6 +4,7 @@ import {
   type CdnCacheableHeaderInput,
 } from "vinext/shims/cdn-cache";
 import { recordRouteCacheabilityCdnTags } from "vinext/shims/cacheability-classification";
+import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 
 export { isNonCacheableCacheControl } from "vinext/shims/cdn-cache";
 
@@ -19,6 +20,14 @@ export const STATIC_CACHE_CONTROL = "s-maxage=31536000, stale-while-revalidate";
 const STALE_REVALIDATE_CACHE_CONTROL = "s-maxage=0, stale-while-revalidate";
 
 export const NO_STORE_CACHE_CONTROL = "no-store, must-revalidate";
+
+/**
+ * Development documents and RSC/data payloads. Next.js sends a bare `no-store`
+ * (vercel/next.js#97505): `must-revalidate` only governs reuse of a stored
+ * stale response, and nothing is stored. Dev static assets keep a
+ * revalidatable header so unchanged files still come back as `304`.
+ */
+export const DEV_DOCUMENT_CACHE_CONTROL = "no-store";
 
 const SHARED_CACHE_DIRECTIVE_RE = /(?:^|,)\s*s-maxage\s*=/i;
 export function shouldUseNextDeployCacheControl(): boolean {
@@ -181,8 +190,9 @@ export function reconcileCdnResponseHeadersAfterOuterPolicy(
 /** Apply adapter-owned build identity to an HTML or RSC page response. */
 export function applyCdnResponseIdentityHeaders(response: Response, request: Request): Response {
   const accept = request.headers.get("Accept")?.toLowerCase() ?? "";
+  // Classify the pathname routing sees, so `/_next/%64ata/...` is data too.
   const isPagesDataRequest = /(?:^|\/)_next\/data\/[^/]+\/.+\.json$/.test(
-    new URL(request.url).pathname,
+    decodePercentEncodedUnreserved(new URL(request.url).pathname),
   );
   if (request.headers.get("RSC") !== "1" && !accept.includes("text/html") && !isPagesDataRequest) {
     return response;

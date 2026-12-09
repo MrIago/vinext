@@ -1,3 +1,7 @@
+import type {
+  AppPageInterceptBranchChildren,
+  AppPageInterceptLayoutSlot,
+} from "./app-page-route-wiring.js";
 import { buildRouteTrie, trieMatchRaw } from "../routing/route-trie.js";
 import {
   extractRawRoutePatternParams,
@@ -26,6 +30,11 @@ export const SIBLING_PAGE_INTERCEPT_SLOT_KEY = "__vinext_page_intercept";
 type AppRscRouteParams = RoutePatternParams;
 
 type AppRscInterceptForMatching = {
+  /**
+   * Whether the intercepted render takes a `dynamic = "force-dynamic"` file
+   * of the intercept's own (request-stage metadata only).
+   */
+  forceDynamic?: boolean;
   targetPattern: string;
   /**
    * URL pattern of the *intercepting route* (the path that owns the slot,
@@ -72,6 +81,11 @@ type AppRscInterceptForMatching = {
   interceptErrors?: readonly unknown[];
   interceptErrorTreePositions?: readonly number[];
   __loadInterceptErrors?: readonly (() => Promise<unknown>)[] | null;
+  interceptLayoutPageSlots?: readonly string[];
+  interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[];
+  interceptLayoutSlotModules?: readonly unknown[];
+  __loadInterceptLayoutSlotModules?: readonly (() => Promise<unknown>)[] | null;
+  interceptBranchChildren?: readonly AppPageInterceptBranchChildren[];
   /** The `default` file of the directory holding the slot, if any. */
   ownerDefault?: unknown;
   __loadOwnerDefault?: (() => Promise<unknown>) | null;
@@ -85,6 +99,13 @@ type AppRscSlotForMatching = {
 
 type AppRscSiblingInterceptForMatching = {
   id?: string | null;
+  /**
+   * Whether the intercepted render takes a `dynamic = "force-dynamic"` file
+   * of the intercept's own (request-stage metadata only).
+   */
+  forceDynamic?: boolean;
+  /** The same for the intercept's own layouts and page alone. */
+  branchForceDynamic?: boolean;
   targetPattern: string;
   sourceMatchPattern: string | null;
   sourcePageSegments?: readonly string[];
@@ -118,6 +139,10 @@ type AppRscSiblingInterceptForMatching = {
   interceptErrors?: readonly unknown[];
   interceptErrorTreePositions?: readonly number[];
   __loadInterceptErrors?: readonly (() => Promise<unknown>)[] | null;
+  interceptLayoutPageSlots?: readonly string[];
+  interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[];
+  interceptLayoutSlotModules?: readonly unknown[];
+  __loadInterceptLayoutSlotModules?: readonly (() => Promise<unknown>)[] | null;
   params: readonly string[];
 };
 
@@ -126,6 +151,11 @@ type AppRscRouteForMatching = {
   ids?: {
     route?: string | null;
   } | null;
+  /**
+   * Whether the route's layouts or its slots force dynamic (request-stage
+   * metadata only).
+   */
+  layoutTreeForceDynamic?: boolean;
   pattern: string;
   patternParts: string[];
   routeHandler?: unknown;
@@ -201,6 +231,9 @@ type AppRscInterceptLookupEntry = {
    * interception marker, so the owner is the intercepting route itself.
    */
   ownerIsInterceptingRoute: boolean;
+  forceDynamic: boolean;
+  /** A sibling intercept's flag for its own layouts and page alone. */
+  branchForceDynamic?: boolean;
   slotKey: string;
   targetPattern: string;
   targetPatternParts: string[];
@@ -232,6 +265,11 @@ type AppRscInterceptLookupEntry = {
   interceptErrors?: readonly unknown[];
   interceptErrorTreePositions?: readonly number[];
   __loadInterceptErrors?: readonly (() => Promise<unknown>)[] | null;
+  interceptLayoutPageSlots?: readonly string[];
+  interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[];
+  interceptLayoutSlotModules?: readonly unknown[];
+  __loadInterceptLayoutSlotModules?: readonly (() => Promise<unknown>)[] | null;
+  interceptBranchChildren?: readonly AppPageInterceptBranchChildren[];
   ownerDefault?: unknown;
   __loadOwnerDefault?: (() => Promise<unknown>) | null;
   __loadState: AppRscInterceptLoadState;
@@ -296,9 +334,18 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
   decodedPathnamePatterns: readonly string[] = [],
 ): {
   hasInterceptionId(interceptionId: string): boolean;
-  matchRoute(url: string): { route: Route; params: AppRscRouteParams } | null;
-  matchRequestRoute(url: string): { route: Route; params: AppRscRouteParams } | null;
-  matchRawRequestRoute(url: string): { route: Route; params: AppRscRouteParams } | null;
+  matchRoute(
+    url: string,
+    excludedRoutes?: ReadonlySet<Route>,
+  ): { route: Route; params: AppRscRouteParams } | null;
+  matchRequestRoute(
+    url: string,
+    excludedRoutes?: ReadonlySet<Route>,
+  ): { route: Route; params: AppRscRouteParams } | null;
+  matchRawRequestRoute(
+    url: string,
+    excludedRoutes?: ReadonlySet<Route>,
+  ): { route: Route; params: AppRscRouteParams } | null;
   findIntercept(
     pathname: string,
     sourcePathname?: string | null,
@@ -323,18 +370,29 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
     }
   }
 
+  // Next.js resumes routing past a route that rejected the path (a
+  // `dynamicParams = false` miss): resolve-routes.ts skips every page it
+  // already invoked (`invokedOutputs`), so the next matching route renders.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/lib/router-utils/resolve-routes.ts
+  function trieExcluding(excludedRoutes: ReadonlySet<Route> | undefined) {
+    if (excludedRoutes === undefined || excludedRoutes.size === 0) return routeTrie;
+    return buildRouteTrie(routes.filter((route) => !excludedRoutes.has(route)));
+  }
+
   function matchRawRequestParts(
     rawParts: string[],
+    excludedRoutes?: ReadonlySet<Route>,
   ): { route: Route; params: AppRscRouteParams } | null {
-    const result = trieMatchRaw(routeTrie, rawParts);
+    const result = trieMatchRaw(trieExcluding(excludedRoutes), rawParts);
     if (result) normalizeMatchedParamsForRoute(result);
     return result;
   }
 
   function matchRequestParts(
     rawParts: string[],
+    excludedRoutes?: ReadonlySet<Route>,
   ): { route: Route; params: AppRscRouteParams } | null {
-    const result = matchRawRequestParts(rawParts);
+    const result = matchRawRequestParts(rawParts, excludedRoutes);
     if (!result) return null;
     // Next.js matches the raw pathname, so `/%61` reaches `/[slug]`, but that
     // page then answers from the response cached under the decoded pathname:
@@ -364,6 +422,7 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
       if (
         route &&
         route !== result.route &&
+        excludedRoutes?.has(route) !== true &&
         (isCanonicalPathEncoding(rawParts, decodedParts) ||
           getRenderedConcreteUrlPathsForRoute(route.pattern)?.has(`/${decodedPathname}`) === true)
       ) {
@@ -377,17 +436,17 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
     hasInterceptionId(interceptionId) {
       return interceptionIds.has(interceptionId);
     },
-    matchRoute(url) {
+    matchRoute(url, excludedRoutes) {
       // Next.js routes a rewrite destination exactly like a direct request to
       // it: on its still-encoded segments, so `/en/%64ashboard` is not the
       // static `/en/dashboard` that middleware compared the pathname against.
-      return matchRequestParts(appRscPathnameParts(url));
+      return matchRequestParts(appRscPathnameParts(url), excludedRoutes);
     },
-    matchRequestRoute(url) {
-      return matchRequestParts(appRscPathnameParts(url));
+    matchRequestRoute(url, excludedRoutes) {
+      return matchRequestParts(appRscPathnameParts(url), excludedRoutes);
     },
-    matchRawRequestRoute(url) {
-      return matchRawRequestParts(appRscPathnameParts(url));
+    matchRawRequestRoute(url, excludedRoutes) {
+      return matchRawRequestParts(appRscPathnameParts(url), excludedRoutes);
     },
     findIntercept(
       pathname,
@@ -560,9 +619,37 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
           renderedSourceParams && entry.sourceMatchPatternParts !== null
             ? pickPatternParams(renderedSourceParams, entry.sourceMatchPatternParts)
             : (renderedSourceParams ?? createRouteParams());
-        const renderedSourceSegments =
-          routes[rendersOwnerRoute ? entry.sourceRouteIndex : concreteSourceRouteIndex]
-            ?.routeSegments;
+        const renderedSourceRouteIndex = rendersOwnerRoute
+          ? entry.sourceRouteIndex
+          : concreteSourceRouteIndex;
+        const renderedSourceRoute = routes[renderedSourceRouteIndex];
+        const renderedSourceSegments = renderedSourceRoute?.routeSegments;
+        // A descendant that inherits the slot renders its own pages in the
+        // owner's other slots, so its copy of the intercept holds the config
+        // of that render.
+        const renderedInterceptCopy =
+          entry.slotKey === SIBLING_PAGE_INTERCEPT_SLOT_KEY
+            ? undefined
+            : renderedSourceRoute?.slots?.[entry.slotKey]?.intercepts?.find(
+                (intercept) =>
+                  intercept.targetPattern === entry.targetPattern &&
+                  (intercept.sourceMatchPattern ?? null) === entry.sourceMatchPattern &&
+                  (intercept.sourcePageSegments ?? []).join("/") ===
+                    (entry.sourcePageSegments ?? []).join("/"),
+              );
+        // A sibling intercept whose owner only stands in for the marker
+        // directory renders in the source route's place, under all of its
+        // layouts and slots, including those below the owner folder.
+        const renderedLayoutTreeForceDynamic =
+          entry.slotKey === SIBLING_PAGE_INTERCEPT_SLOT_KEY && !entry.ownerIsInterceptingRoute
+            ? renderedSourceRoute?.layoutTreeForceDynamic
+            : undefined;
+        const forceDynamic =
+          typeof renderedLayoutTreeForceDynamic === "boolean"
+            ? entry.branchForceDynamic === true || renderedLayoutTreeForceDynamic
+            : typeof renderedInterceptCopy?.forceDynamic === "boolean"
+              ? renderedInterceptCopy.forceDynamic
+              : entry.forceDynamic;
         const match = {
           ...entry,
           page: entry.__loadState.page,
@@ -600,7 +687,8 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
             entry.sourceMatchPatternParts?.length === 0,
           sourceRouteLacksSlot,
           rendersWholeInterceptingRoute,
-          sourceRouteIndex: rendersOwnerRoute ? entry.sourceRouteIndex : concreteSourceRouteIndex,
+          forceDynamic,
+          sourceRouteIndex: renderedSourceRouteIndex,
           // The params above the interception marker, the owner's and those of
           // the slot's folders, take the values the interception rewrite
           // captures from the source pathname, as the root params do. Where
@@ -893,6 +981,7 @@ function createInterceptLookup<Route extends AppRscRouteForMatching>(
             interceptionGraphId: null,
             sourceRouteIndex: ownerRouteIndex,
             ownerIsInterceptingRoute: false,
+            forceDynamic: intercept.forceDynamic === true,
             slotKey,
             slotId: typeof slotModule.id === "string" ? slotModule.id : null,
             targetRouteGraphId: resolveTargetRouteGraphId(intercept.targetPattern),
@@ -926,6 +1015,11 @@ function createInterceptLookup<Route extends AppRscRouteForMatching>(
             interceptErrors: intercept.interceptErrors,
             interceptErrorTreePositions: intercept.interceptErrorTreePositions,
             __loadInterceptErrors: intercept.__loadInterceptErrors,
+            interceptLayoutPageSlots: intercept.interceptLayoutPageSlots,
+            interceptLayoutSlots: intercept.interceptLayoutSlots,
+            interceptLayoutSlotModules: intercept.interceptLayoutSlotModules,
+            __loadInterceptLayoutSlotModules: intercept.__loadInterceptLayoutSlotModules,
+            interceptBranchChildren: intercept.interceptBranchChildren,
             ownerDefault: intercept.ownerDefault,
             __loadOwnerDefault: intercept.__loadOwnerDefault,
             __loadState: {
@@ -956,6 +1050,8 @@ function createInterceptLookup<Route extends AppRscRouteForMatching>(
           ownerIsInterceptingRoute:
             !isAppRouteHandlerRoute(route) &&
             isInterceptingRoute(route.routeSegments, intercept.sourcePageSegments),
+          forceDynamic: intercept.forceDynamic === true,
+          branchForceDynamic: intercept.branchForceDynamic === true,
           slotKey: SIBLING_PAGE_INTERCEPT_SLOT_KEY,
           slotId: typeof intercept.slotId === "string" ? intercept.slotId : null,
           targetRouteGraphId: resolveTargetRouteGraphId(intercept.targetPattern),
@@ -989,6 +1085,10 @@ function createInterceptLookup<Route extends AppRscRouteForMatching>(
           interceptErrors: intercept.interceptErrors,
           interceptErrorTreePositions: intercept.interceptErrorTreePositions,
           __loadInterceptErrors: intercept.__loadInterceptErrors,
+          interceptLayoutPageSlots: intercept.interceptLayoutPageSlots,
+          interceptLayoutSlots: intercept.interceptLayoutSlots,
+          interceptLayoutSlotModules: intercept.interceptLayoutSlotModules,
+          __loadInterceptLayoutSlotModules: intercept.__loadInterceptLayoutSlotModules,
           __loadState: {
             page: intercept.page,
             pageLoading: null,

@@ -3,6 +3,7 @@ import {
   isAppRouterRscRequestForPath,
   isAppRouterServerActionRequestForPath,
   waitForAppRouterHydration,
+  waitForResponseEnd,
 } from "../helpers";
 
 const BASE = "http://localhost:4174";
@@ -76,7 +77,7 @@ test.describe("Parallel Routes", () => {
         }
         router.refresh();
       });
-      await (await refresh).finished();
+      await waitForResponseEnd(page, await refresh);
       await page.waitForTimeout(500);
       await expect(page.locator("h1")).toHaveText("Settings");
       await expect(page.locator('[data-testid="team-default"]')).toBeVisible();
@@ -234,30 +235,30 @@ test.describe("Intercepting Routes", () => {
 
     // A refresh asks for it from the same source again, as Next.js re-sends
     // its previousNextUrl, and keeps it.
-    const refresh = page.waitForRequest(
-      (request) =>
-        request.url().includes("/intercept-source-group/club/static/pics/1") &&
-        request.headers()["rsc"] === "1",
+    const refresh = page.waitForResponse(
+      (response) =>
+        response.url().includes("/intercept-source-group/club/static/pics/1") &&
+        response.request().headers()["rsc"] === "1",
     );
     await refreshRouter(page);
-    const refreshRequest = await refresh;
-    expect(refreshRequest.headers()["x-vinext-interception-context"]).toBe(
+    const refreshResponse = await refresh;
+    expect(refreshResponse.request().headers()["x-vinext-interception-context"]).toBe(
       "/nextjs-compat/intercept-source-group/club/static",
     );
     await expectInterceptingRoute(/\/intercept-source-group\/club\/static\/pics\/1$/);
     // The slots showing their defaults keep them, refresh after refresh, as
     // Next.js keeps a default segment's content. The response commits after
     // its body is read.
-    await (await refreshRequest.response())?.finished();
+    await waitForResponseEnd(page, refreshResponse);
     await page.waitForTimeout(500);
     await expectOtherSlotsInDefault(page);
-    const secondRefresh = page.waitForRequest(
-      (request) =>
-        request.url().includes("/intercept-source-group/club/static/pics/1") &&
-        request.headers()["rsc"] === "1",
+    const secondRefresh = page.waitForResponse(
+      (response) =>
+        response.url().includes("/intercept-source-group/club/static/pics/1") &&
+        response.request().headers()["rsc"] === "1",
     );
     await refreshRouter(page);
-    await (await (await secondRefresh).response())?.finished();
+    await waitForResponseEnd(page, await secondRefresh);
     await page.waitForTimeout(500);
     await expectInterceptingRoute(/\/intercept-source-group\/club\/static\/pics\/1$/);
     await expectOtherSlotsInDefault(page);
@@ -1252,6 +1253,79 @@ test.describe("Shallow Routing (history.pushState/replaceState)", () => {
       "pathname: /shallow-test/sub",
       { timeout: 10_000 },
     );
+  });
+
+  // Ported from Next.js (cloudflare/vinext#3678):
+  // test/e2e/app-dir/shallow-routing/shallow-routing.test.ts, "a component that
+  // suspends on data for the new URL". The router applies the URL as a
+  // Transition, so React keeps showing the current content until the new
+  // content is ready. If it showed the Suspense fallback instead, the input
+  // would be hidden and lose focus.
+  test.describe("a component that suspends on data for the new URL", () => {
+    async function expectInputToKeepFocus(page: Page, value: string): Promise<void> {
+      await expect(page.locator("#input")).toHaveValue(value);
+      expect(await page.evaluate(() => document.activeElement?.id)).toBe("input");
+    }
+
+    test("keeps showing the current content on replaceState", async ({ page }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      // Each keystroke writes the URL with replaceState.
+      await page.locator("#input").pressSequentially("abc");
+      await expect(page.locator("#loaded")).toHaveText("abc");
+      await expectInputToKeepFocus(page, "abc");
+    });
+
+    test("keeps showing the current content on pushState", async ({ page }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      await page.locator("#input").click();
+      // Enter writes the URL with pushState.
+      await page.keyboard.press("Enter");
+      await expect(page.locator("#loaded")).toHaveText("pushed");
+      await expectInputToKeepFocus(page, "");
+    });
+  });
+
+  // Ported from cloudflare/vinext#2835 (by @sensei-woo), issue #1541: a
+  // pushState made after a Back/Forward traversal must not alias the
+  // traversed-to entry, or the next Back restores its snapshot and
+  // usePathname() freezes on a stale pathname while the URL moves on.
+  test("usePathname stays in sync with the URL through back/forward around interleaved pushState", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/shallow-test`);
+    await waitForAppRouterHydration(page);
+
+    // Two shallow pushes: /shallow-test -> /shallow-test/sub -> ?filter=active
+    await page.locator('[data-testid="push-path"]').click({ noWaitAfter: true });
+    await expect(page.locator('[data-testid="pathname"]')).toHaveText(
+      "pathname: /shallow-test/sub",
+    );
+    await page.locator('[data-testid="push-filter"]').click({ noWaitAfter: true });
+    await expect(page.locator('[data-testid="pathname"]')).toHaveText("pathname: /shallow-test");
+    await expect(page.locator('[data-testid="search"]')).toHaveText("search: filter=active");
+
+    // Traverse back, then push again from the restored entry.
+    await page.goBack();
+    await expect(page.locator('[data-testid="pathname"]')).toHaveText(
+      "pathname: /shallow-test/sub",
+    );
+    await page.locator('[data-testid="push-filter"]').click({ noWaitAfter: true });
+    await expect(page.locator('[data-testid="pathname"]')).toHaveText("pathname: /shallow-test");
+
+    // The Back after a post-traversal pushState is the aliasing case.
+    await page.goBack();
+    await expect.poll(() => new URL(page.url()).pathname).toBe("/shallow-test/sub");
+    await expect(page.locator('[data-testid="pathname"]')).toHaveText(
+      "pathname: /shallow-test/sub",
+    );
+    await expect(page.locator('[data-testid="search"]')).toHaveText("search: ");
+
+    await page.goForward();
+    await expect.poll(() => new URL(page.url()).pathname).toBe("/shallow-test");
+    await expect(page.locator('[data-testid="pathname"]')).toHaveText("pathname: /shallow-test");
+    await expect(page.locator('[data-testid="search"]')).toHaveText("search: filter=active");
   });
 
   // Ported from Next.js:

@@ -14,13 +14,20 @@ import os from "node:os";
 import path from "node:path";
 import { toSlash } from "pathslash";
 import { pathToFileURL } from "node:url";
-import { createBuilder, createServer, resolveConfig, type Plugin } from "vite";
+import {
+  createBuilder,
+  createServer,
+  resolveConfig,
+  type Plugin,
+  type PluginOption,
+  type ViteDevServer,
+} from "vite";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 import { VINEXT_BUILD_LIFECYCLE_CONFIG } from "../packages/vinext/src/build/lifecycle.js";
 import { emitPrerenderPathManifest } from "../packages/vinext/src/build/prerender-paths.js";
 import { runPrerender } from "../packages/vinext/src/build/run-prerender.js";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { buildAppFixture, createIsolatedFixture } from "./helpers.js";
 
 const APP_FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-build-outdir");
 const PAGES_FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/pages-build-outdir");
@@ -43,6 +50,16 @@ afterAll(() => {
   for (const dir of temporaryDirs) fs.rmSync(dir, { recursive: true, force: true });
 });
 
+function tmpTellsCaseApart(): boolean {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-case-"));
+  try {
+    fs.mkdirSync(path.join(dir, "a"));
+    return !fs.existsSync(path.join(dir, "A"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function isolatedFixture(sourceDir: string, nodeModulesDir?: string): Promise<string> {
   const fixtureDir = await createIsolatedFixture(
     sourceDir,
@@ -52,6 +69,37 @@ async function isolatedFixture(sourceDir: string, nodeModulesDir?: string): Prom
   );
   temporaryDirs.push(fixtureDir);
   return fixtureDir;
+}
+
+async function listen(server: ViteDevServer): Promise<string> {
+  await server.listen();
+  const address = server.httpServer?.address();
+  if (!address || typeof address === "string") throw new Error("dev server has no address");
+  return `http://127.0.0.1:${address.port}`;
+}
+
+/**
+ * Build the fixture, then start a dev server on it, as `vinext build` then
+ * `vinext dev` in the same project would.
+ */
+async function buildThenServe(
+  fixtureDir: string,
+  plugins: () => PluginOption[],
+  fsAllow?: string[],
+) {
+  const config = {
+    root: fixtureDir,
+    configFile: false as const,
+    cacheDir: path.join(fixtureDir, ".vite-cache"),
+    logLevel: "silent" as const,
+  };
+  const builder = await createBuilder({ ...config, plugins: plugins() });
+  await builder.buildApp();
+  return createServer({
+    ...config,
+    plugins: plugins(),
+    server: { port: 0, host: "127.0.0.1", ...(fsAllow ? { fs: { allow: fsAllow } } : {}) },
+  });
 }
 
 function listFiles(dir: string): string[] {
@@ -91,6 +139,26 @@ describe("build.outDir", () => {
       ]),
     );
     expect(listFiles(path.join(outDir, "client")).some((file) => file.endsWith(".js"))).toBe(true);
+  }, 180_000);
+
+  // Like Next.js's `<distDir>/BUILD_ID`, the server metadata follows
+  // build.outDir, not the bundle dirs. buildAppFixture sets custom RSC, SSR
+  // and client dirs and roots build.outDir in the same temp dir, so a build
+  // leaves nothing in the fixture's `dist` for a concurrent build to clobber.
+  it("keeps the test helper's build, BUILD_ID included, out of the fixture's dist", async () => {
+    const fixtureDir = await isolatedFixture(APP_FIXTURE_SOURCE_DIR);
+    // The hybrid Pages Router bundle is only built by the build lifecycle.
+    fs.rmSync(path.join(fixtureDir, "pages"), { recursive: true });
+
+    const entryPath = await buildAppFixture(fixtureDir);
+    const outDir = path.dirname(path.dirname(entryPath));
+    temporaryDirs.push(outDir);
+
+    expect(fs.existsSync(path.join(fixtureDir, "dist"))).toBe(false);
+    expect(listFiles(path.join(outDir, "server"))).toEqual(
+      expect.arrayContaining(["index.js", "ssr/index.js", "BUILD_ID", "vinext-server.json"]),
+    );
+    expect(fs.readFileSync(path.join(outDir, "server", "BUILD_ID"), "utf-8").trim()).not.toBe("");
   }, 180_000);
 
   it("cleans, builds and prerenders a hybrid project under a relative build.outDir", async () => {
@@ -696,4 +764,192 @@ describe("build.outDir", () => {
       await server.close();
     }
   }, 120_000);
+
+  // Next's dev server never serves files from its distDir.
+  it("doesn't serve a previous build's output from the dev server", async () => {
+    const fixtureDir = await isolatedFixture(APP_FIXTURE_SOURCE_DIR);
+    const server = await buildThenServe(fixtureDir, () => [vinext({ appDir: fixtureDir })]);
+    try {
+      const baseUrl = await listen(server);
+      const files = listFiles(path.join(fixtureDir, "dist"));
+      expect(files).toEqual(
+        expect.arrayContaining(["server/index.js", "server/ssr/index.js", "server/BUILD_ID"]),
+      );
+      for (const file of files) {
+        for (const url of [`/dist/${file}`, `/dist/${file}?raw`]) {
+          expect((await fetch(baseUrl + url)).status, url).toBe(403);
+        }
+      }
+      // The project's own files are still served.
+      expect((await fetch(`${baseUrl}/app/page.tsx`)).status).toBe(200);
+    } finally {
+      await server.close();
+    }
+  }, 180_000);
+
+  it("doesn't serve output dirs outside build.outDir from the dev server", async () => {
+    const fixtureDir = await isolatedFixture(APP_FIXTURE_SOURCE_DIR);
+    // A platform plugin may move build.outDir and give a server environment
+    // its own outDir, as the Cloudflare plugin does for its Worker, from a
+    // configEnvironment hook, which runs after every config hook.
+    const platform: Plugin = {
+      name: "test:platform-outdirs",
+      config: () => ({ build: { outDir: "out" } }),
+      configEnvironment: (name) => (name === "rsc" ? { build: { outDir: "worker" } } : undefined),
+    };
+    const server = await buildThenServe(fixtureDir, () => [
+      vinext({ appDir: fixtureDir, clientOutDir: "assets" }),
+      platform,
+    ]);
+    try {
+      const baseUrl = await listen(server);
+      expect(fs.existsSync(path.join(fixtureDir, "dist"))).toBe(false);
+      const files = ["out", "worker", "assets"].flatMap((dir) =>
+        listFiles(path.join(fixtureDir, dir)).map((file) => `${dir}/${file}`),
+      );
+      expect(files).toEqual(
+        expect.arrayContaining([
+          "out/server/BUILD_ID",
+          "worker/index.js",
+          "assets/.vite/manifest.json",
+        ]),
+      );
+      for (const file of files) {
+        for (const url of [`/${file}`, `/${file}?raw`]) {
+          expect((await fetch(baseUrl + url)).status, url).toBe(403);
+        }
+      }
+    } finally {
+      await server.close();
+    }
+  }, 180_000);
+
+  it("still serves the sources beside an output dir with glob syntax in its name", async () => {
+    const fixtureDir = await isolatedFixture(APP_FIXTURE_SOURCE_DIR);
+    // The deny glob for l@b must match only l@b, not the page's lib/.
+    const platform: Plugin = { name: "test:outdir", config: () => ({ build: { outDir: "l@b" } }) };
+    const server = await buildThenServe(fixtureDir, () => [
+      vinext({ appDir: fixtureDir }),
+      platform,
+    ]);
+    try {
+      const baseUrl = await listen(server);
+      expect(listFiles(path.join(fixtureDir, "l@b"))).toContain("server/BUILD_ID");
+      expect((await fetch(`${baseUrl}/l@b/server/BUILD_ID`)).status).toBe(403);
+      expect((await fetch(`${baseUrl}/lib/heading.ts`)).status).toBe(200);
+      const page = await fetch(`${baseUrl}/`);
+      expect(page.status).toBe(200);
+      expect(await page.text()).toContain("Build outDir App");
+    } finally {
+      await server.close();
+    }
+  }, 180_000);
+
+  // A file system that ignores case can't hold both lib/ and LIB/.
+  it.runIf(tmpTellsCaseApart())(
+    "still serves the sources beside an output dir differing from them only in case",
+    async () => {
+      const fixtureDir = await isolatedFixture(APP_FIXTURE_SOURCE_DIR);
+      // Vite matches deny globs ignoring case, so a glob for LIB would match lib/.
+      const platform: Plugin = {
+        name: "test:outdir",
+        config: () => ({ build: { outDir: "LIB" } }),
+      };
+      const server = await buildThenServe(fixtureDir, () => [
+        vinext({ appDir: fixtureDir }),
+        platform,
+      ]);
+      try {
+        const baseUrl = await listen(server);
+        expect(listFiles(path.join(fixtureDir, "LIB"))).toContain("server/BUILD_ID");
+        expect((await fetch(`${baseUrl}/lib/heading.ts`)).status).toBe(200);
+        const page = await fetch(`${baseUrl}/`);
+        expect(page.status).toBe(200);
+        expect(await page.text()).toContain("Build outDir App");
+      } finally {
+        await server.close();
+      }
+    },
+    180_000,
+  );
+
+  it("keeps the output dirs denied when a later config hook sets server.fs.deny", async () => {
+    const fixtureDir = await isolatedFixture(APP_FIXTURE_SOURCE_DIR);
+    const platform: Plugin = {
+      name: "test:platform-outdirs",
+      config: () => ({ environments: { rsc: { build: { outDir: "worker" } } } }),
+    };
+    // Runs after vinext's post-ordered config hook. mergeConfig appends its
+    // entry to the list vinext set.
+    const lateDeny: Plugin = {
+      name: "test:late-deny",
+      enforce: "post",
+      config: { order: "post", handler: () => ({ server: { fs: { deny: ["late-deny.txt"] } } }) },
+    };
+    const server = await buildThenServe(fixtureDir, () => [
+      vinext({ appDir: fixtureDir }),
+      platform,
+      lateDeny,
+    ]);
+    try {
+      const baseUrl = await listen(server);
+      expect(server.config.server.fs.deny).toEqual(
+        expect.arrayContaining([".env", "**/.git/**", "late-deny.txt"]),
+      );
+      const files = ["dist", "worker"].flatMap((dir) =>
+        listFiles(path.join(fixtureDir, dir)).map((file) => `${dir}/${file}`),
+      );
+      expect(files).toEqual(expect.arrayContaining(["dist/server/BUILD_ID", "worker/index.js"]));
+      for (const file of files) {
+        expect((await fetch(`${baseUrl}/${file}`)).status, file).toBe(403);
+      }
+    } finally {
+      await server.close();
+    }
+  }, 180_000);
+
+  it("doesn't serve Nitro's build output from the dev server", async () => {
+    const fixtureDir = await isolatedFixture(
+      NITRO_PAGES_FIXTURE_SOURCE_DIR,
+      path.join(NITRO_PAGES_FIXTURE_SOURCE_DIR, "node_modules"),
+    );
+    const nitroModule = (await import(
+      pathToFileURL(path.join(fixtureDir, "node_modules/nitro/dist/vite.mjs")).href
+    )) as { nitro(config?: Record<string, unknown>): Plugin[] };
+    // Nitro's dev worker loads its runtime (dist/runtime/internal/vite/
+    // dev-entry.mjs) through Vite by its real path, in the repo's pnpm store.
+    // In an installed project Vite allows that store itself: it reads
+    // virtualStoreDir from node_modules/.modules.yaml (resolveServerOptions
+    // in vite/src/node/server/index.ts). This fixture's node_modules is a
+    // hand-made symlink farm without that file, so allow the store the same
+    // way, or the runner fails with "Failed to load url ... dev-entry.mjs".
+    const pnpmStore = path.resolve(
+      fs.realpathSync(path.join(fixtureDir, "node_modules/nitro")),
+      "../../..",
+    );
+    const server = await buildThenServe(
+      fixtureDir,
+      () => [
+        vinext({ appDir: fixtureDir }),
+        nitroModule.nitro({ buildDir: path.join(fixtureDir, ".nitro") }),
+      ],
+      [fixtureDir, pnpmStore],
+    );
+    try {
+      const baseUrl = await listen(server);
+      const files = listFiles(path.join(fixtureDir, ".output", "server"));
+      // Nitro answers requests for other files itself.
+      const modules = files.filter((file) => file.endsWith(".mjs"));
+      expect(modules).toContain("index.mjs");
+      for (const file of modules) {
+        for (const url of [`/.output/server/${file}`, `/.output/server/${file}?raw`]) {
+          expect((await fetch(baseUrl + url)).status, url).toBe(403);
+        }
+      }
+      // The public directory is still served.
+      expect((await fetch(`${baseUrl}/hello.txt`)).status).toBe(200);
+    } finally {
+      await server.close();
+    }
+  }, 180_000);
 });

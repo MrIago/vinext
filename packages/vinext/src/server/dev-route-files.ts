@@ -1,7 +1,11 @@
 import path from "pathslash";
 import type { ValidFileMatcher } from "../routing/file-matcher.js";
 import { isPathInside } from "../utils/path.js";
-import { matchMetadataFileBaseName, METADATA_FILE_MAP } from "./metadata-routes.js";
+import {
+  matchMetadataFile,
+  matchMetadataFileBaseName,
+  METADATA_FILE_MAP,
+} from "./metadata-routes.js";
 
 const APP_ROUTER_STRUCTURE_FILES = [
   "page",
@@ -15,6 +19,7 @@ const APP_ROUTER_STRUCTURE_FILES = [
   "forbidden",
   "unauthorized",
 ];
+const APP_ROUTE_RUNTIME_FILES = ["page", "route", "layout", "default"];
 
 function relativeParts(dir: string, filePath: string): string[] {
   return path.relative(dir, filePath).split(path.sep).filter(Boolean);
@@ -52,7 +57,7 @@ function isRootGlobalError(parts: readonly string[], matcher: ValidFileMatcher):
   return baseName === "global-error" && matcher.extensionRegex.test(fileName);
 }
 
-function isMetadataRouteFile(parts: readonly string[]): boolean {
+function isMetadataRouteFile(parts: readonly string[], pageExtensions: readonly string[]): boolean {
   const fileName = parts[parts.length - 1];
   if (!fileName) return false;
 
@@ -68,15 +73,10 @@ function isMetadataRouteFile(parts: readonly string[]): boolean {
     );
   }
 
-  const { baseName, extension } = stripLastExtension(fileName);
-  if (!extension) return false;
-
   const routePrefix = visibleRoutePrefix(parts);
   for (const [metaType, config] of Object.entries(METADATA_FILE_MAP)) {
-    if (!matchMetadataFileBaseName(metaType, baseName)) continue;
-    if (!config.nestable && routePrefix !== "") return false;
-    if (config.staticExtensions.includes(extension)) return true;
-    if (config.dynamicExtensions.includes(extension)) return true;
+    if (!config.nestable && routePrefix !== "") continue;
+    if (matchMetadataFile(metaType, fileName, pageExtensions)) return true;
   }
 
   return false;
@@ -98,6 +98,22 @@ export function shouldInvalidateAppRouteFile(
   return (
     isAppRouterStructureFile(fileName, matcher) ||
     isRootGlobalError(parts, matcher) ||
-    isMetadataRouteFile(parts)
+    isMetadataRouteFile(parts, matcher.extensions)
   );
+}
+
+export function shouldRevalidateAppRouteRuntimeFile(
+  appDir: string,
+  filePath: string,
+  matcher: ValidFileMatcher,
+): boolean {
+  if (!isPathInside(appDir, filePath)) return false;
+
+  const parts = relativeParts(appDir, filePath);
+  if (parts.length === 0 || isPrivateAppPath(parts)) return false;
+
+  const fileName = parts[parts.length - 1];
+  if (!fileName) return false;
+  const { baseName } = stripLastExtension(fileName);
+  return APP_ROUTE_RUNTIME_FILES.includes(baseName) && matcher.extensionRegex.test(fileName);
 }
